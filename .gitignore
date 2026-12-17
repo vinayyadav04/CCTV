@@ -1,0 +1,32 @@
+# Python / ML virtualenvs & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Model weights, datasets & video binaries
+*.pt
+*.onnx
+*.engine
+*.mp4
+*.avi
+*.mkv
+*.zip
+mall_dataset/
+ml-service/runs/
+
+# Local simulator binaries & cached downloads
+tools/rtsp-simulator/mediamtx.exe
+tools/rtsp-simulator/cache/
+tools/rtsp-simulator/LICENSE
+tools/rtsp-simulator/auto.key
+tools/rtsp-simulator/auto.crt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.vs/

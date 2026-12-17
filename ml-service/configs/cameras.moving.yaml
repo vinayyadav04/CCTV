@@ -1,0 +1,29 @@
+cameras:
+  - camera_id: 1
+    mall_id: 1
+    floor_id: 1
+    camera_name: "Moving Camera (Homography Locked)"
+    rtsp_url: "webcam:0"
+    camera_location: "Moving Test"
+    camera_role: "ENTRANCE"
+    resolution: "1280x720"
+    frame_rate: 30
+    inference_fps: 8.0
+    queue_size: 2
+    model_name: "yolo26n.pt"
+    tracker: "bytetrack.yaml"
+    conf_threshold: 0.40
+    imgsz: 480
+    anchor: "center"
+    stabilization_mode: "HOMOGRAPHY"
+    min_inliers: 15
+    stabilize_width: 320
+    zones:
+      - zone_id: 1
+        zone_name: "Anchored Line"
+        zone_type: "EXTERNAL_ENTRY_EXIT"
+        p1: [0.5, 0.0]
+        p2: [0.5, 1.0]
+        positive_cross_event: "ENTRY"
+        negative_cross_event: "EXIT"
+        cooldown_sec: 2.0

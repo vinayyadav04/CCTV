@@ -1,0 +1,50 @@
+cameras:
+  - camera_id: 101
+    mall_id: 1
+    floor_id: 1
+    camera_name: "Mall Entrance Cam 1"
+    rtsp_url: "rtsp://127.0.0.1:8554/mall-cam-1"
+    camera_location: "Main Entrance"
+    camera_role: "ENTRANCE"
+    resolution: "1280x720"
+    frame_rate: 25
+    inference_fps: 5.0
+    queue_size: 2
+    model_name: "yolo26n.pt"
+    tracker: "bytetrack.yaml"
+    conf_threshold: 0.45
+    imgsz: 640
+    zones:
+      - zone_id: 1
+        zone_name: "Gate Line"
+        zone_type: "EXTERNAL_ENTRY_EXIT"
+        p1: [0.1, 0.55]
+        p2: [0.9, 0.55]
+        positive_cross_event: "ENTRY"
+        negative_cross_event: "EXIT"
+        cooldown_sec: 3.0
+
+  - camera_id: 102
+    mall_id: 1
+    floor_id: 2
+    camera_name: "Shopping Center CCTV Cam 2"
+    rtsp_url: "rtsp://127.0.0.1:8554/mall-cam-2"
+    camera_location: "Floor 2 Corridor"
+    camera_role: "CORRIDOR"
+    resolution: "1280x720"
+    frame_rate: 25
+    inference_fps: 5.0
+    queue_size: 2
+    model_name: "yolo26n.pt"
+    tracker: "bytetrack.yaml"
+    conf_threshold: 0.45
+    imgsz: 640
+    zones:
+      - zone_id: 2
+        zone_name: "Corridor Line"
+        zone_type: "EXTERNAL_ENTRY_EXIT"
+        p1: [0.1, 0.55]
+        p2: [0.9, 0.55]
+        positive_cross_event: "ENTRY"
+        negative_cross_event: "EXIT"
+        cooldown_sec: 3.0

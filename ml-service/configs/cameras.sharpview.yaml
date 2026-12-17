@@ -1,0 +1,27 @@
+cameras:
+  - camera_id: 101
+    mall_id: 1
+    floor_id: 1
+    camera_name: "SharpView Mall CCTV"
+    rtsp_url: "rtsp://127.0.0.1:8554/mall-cam-1"
+    camera_location: "Atrium & Upper Walkway"
+    camera_role: "ENTRANCE"
+    resolution: "1280x720"
+    frame_rate: 25
+    inference_fps: 10.0
+    queue_size: 2
+    model_name: "yolo26n.pt"
+    tracker: "bytetrack.yaml"
+    conf_threshold: 0.38
+    imgsz: 480
+    anchor: "center"
+    stabilization_mode: "NONE"
+    zones:
+      - zone_id: 1
+        zone_name: "Main Doorway"
+        zone_type: "EXTERNAL_ENTRY_EXIT"
+        p1: [0.24, 0.83]
+        p2: [0.48, 0.83]
+        positive_cross_event: "ENTRY"
+        negative_cross_event: "EXIT"
+        cooldown_sec: 2.0

@@ -1,0 +1,31 @@
+cameras:
+  - camera_id: 101
+    mall_id: 1
+    floor_id: 1
+    camera_name: "WhatsApp Test Video"
+    rtsp_url: "rtsp://127.0.0.1:8554/mall-cam-1"
+    camera_location: "Mall East Entrance"
+    camera_role: "ENTRANCE"
+    resolution: "1280x720"
+    frame_rate: 25
+    inference_fps: 15.0
+    queue_size: 2
+    reconnect_initial_sec: 0.5
+    reconnect_max_sec: 1.0
+    model_name: "hf:wesjos/YOLO-head-detection/11n-head.pt"
+    tracker: "configs/bytetrack_cctv.yaml"
+    conf_threshold: 0.28
+    imgsz: 640
+    anchor: "center"
+    stabilization_mode: "HOMOGRAPHY"
+    min_inliers: 15
+    stabilize_width: 320
+    zones:
+      - zone_id: 1
+        zone_name: "Entrance 1"
+        zone_type: "EXTERNAL_ENTRY_EXIT"
+        p1: [0.05, 0.48]
+        p2: [0.95, 0.48]
+        positive_cross_event: "ENTRY"
+        negative_cross_event: "EXIT"
+        cooldown_sec: 2.0

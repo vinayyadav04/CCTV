@@ -1,0 +1,58 @@
+cameras:
+  - camera_id: 101
+    mall_id: 1
+    floor_id: 1
+    camera_name: "Gemini Video 1 (Moving/Homography)"
+    rtsp_url: "rtsp://127.0.0.1:8554/mall-cam-1"
+    camera_location: "Entrance 1"
+    camera_role: "ENTRANCE"
+    resolution: "1280x720"
+    frame_rate: 25
+    inference_fps: 10.0
+    queue_size: 2
+    model_name: "yolo26n.pt"
+    tracker: "bytetrack.yaml"
+    conf_threshold: 0.38
+    imgsz: 416
+    anchor: "center"
+    stabilization_mode: "HOMOGRAPHY"
+    min_inliers: 15
+    stabilize_width: 320
+    zones:
+      - zone_id: 1
+        zone_name: "Entrance 1"
+        zone_type: "EXTERNAL_ENTRY_EXIT"
+        p1: [0.05, 0.62]
+        p2: [0.95, 0.62]
+        positive_cross_event: "ENTRY"
+        negative_cross_event: "EXIT"
+        cooldown_sec: 2.0
+
+  - camera_id: 102
+    mall_id: 1
+    floor_id: 2
+    camera_name: "Gemini Video 2 (Moving/Homography)"
+    rtsp_url: "rtsp://127.0.0.1:8554/mall-cam-2"
+    camera_location: "Entrance 2"
+    camera_role: "ENTRANCE"
+    resolution: "1280x720"
+    frame_rate: 25
+    inference_fps: 10.0
+    queue_size: 2
+    model_name: "yolo26n.pt"
+    tracker: "bytetrack.yaml"
+    conf_threshold: 0.38
+    imgsz: 416
+    anchor: "center"
+    stabilization_mode: "HOMOGRAPHY"
+    min_inliers: 15
+    stabilize_width: 320
+    zones:
+      - zone_id: 2
+        zone_name: "Entrance 2"
+        zone_type: "EXTERNAL_ENTRY_EXIT"
+        p1: [0.05, 0.65]
+        p2: [0.95, 0.65]
+        positive_cross_event: "ENTRY"
+        negative_cross_event: "EXIT"
+        cooldown_sec: 2.0

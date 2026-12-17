@@ -1,0 +1,15 @@
+cameras:
+  - camera_id: 101
+    mall_id: 1
+    floor_id: 1
+    camera_name: "Ground Floor Main Entrance (Test)"
+    rtsp_url: "rtsp://127.0.0.1:8554/mall-cam-1"
+    camera_location: "North Gate"
+    camera_role: "ENTRANCE"
+    resolution: "1280x720"
+    frame_rate: 25
+    inference_fps: 5.0
+    queue_size: 2
+    reconnect_initial_sec: 1.0
+    reconnect_max_sec: 30.0
+    read_timeout_sec: 5.0
