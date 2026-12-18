@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Share Device Camera — Mall Occupancy</title>
+  <style>
+    :root { --bg:#121417; --panel:#1c1f24; --border:#2c313a; --text:#eef1f5; --muted:#98a2b3; --green:#32d583; --red:#f97066; --blue:#3b82f6; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:20px; display:flex; justify-content:center; }
+    .box { width:100%; max-width:520px; background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:20px; }
+    h2 { margin:0 0 14px; font-size:18px; }
+    label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+    input, select { width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--border); background:#121417; color:var(--text); font-size:14px; }
+    button { width:100%; margin-top:14px; padding:11px; border-radius:8px; border:none; font-size:15px; font-weight:600; cursor:pointer; color:#fff; background:var(--blue); }
+    button.stop { background:#991b1b; }
+    video { width:100%; margin-top:14px; border-radius:8px; background:#000; border:1px solid var(--border); }
+    .status { margin-top:10px; font-size:13px; color:var(--muted); }
+    .ok { color:var(--green); } .err { color:var(--red); }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+      <h2 style="margin:0;">Share This Device as CCTV Camera</h2>
+      <a href="/" style="color:#98a2b3; font-size:13px; text-decoration:none; border:1px solid #2c313a; padding:5px 10px; border-radius:6px;">← Back to Portal</a>
+    </div>
+    <label>Camera Name</label>
+    <input id="cam-name" value="Teammate Laptop Cam" />
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+      <div><label>Floor ID</label><input id="floor-id" type="number" value="1" min="1" /></div>
+      <div><label>Stream FPS</label><input id="fps" type="number" value="10" min="1" max="20" /></div>
+    </div>
+    <button id="toggle-btn" onclick="toggleShare()">Start Sharing Camera</button>
+    <div id="status" class="status">Ready. Click Start Sharing Camera to allow webcam access.</div>
+    <video id="preview" autoplay playsinline muted></video>
+  </div>
+
+  <script>
+    let stream = null;
+    let ws = null;
+    let timer = null;
+    let sentFrames = 0;
+
+    async function toggleShare() {
+      if (ws) {
+        stopShare();
+        return;
+      }
+      const statusEl = document.getElementById("status");
+      const btn = document.getElementById("toggle-btn");
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("Camera API blocked on HTTP. Ask host to start server with --https.");
+        }
+        statusEl.textContent = "Requesting camera permission...";
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "environment" },
+          audio: false,
+        });
+        const video = document.getElementById("preview");
+        video.srcObject = stream;
+
+        const name = document.getElementById("cam-name").value.trim() || "Browser Cam";
+        const floorId = Number(document.getElementById("floor-id").value) || 1;
+        const fps = Math.max(1, Math.min(20, Number(document.getElementById("fps").value) || 10));
+        let deviceId = localStorage.getItem("mall_cam_device_id");
+        if (!deviceId) {
+          deviceId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
+          localStorage.setItem("mall_cam_device_id", deviceId);
+        }
+
+        const regRes = await fetch("/api/cameras/register-browser", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ camera_name: name, floor_id: floorId, inference_fps: fps, device_id: deviceId }),
+        });
+        const reg = await regRes.json();
+
+        const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(`${wsProto}//${location.host}${reg.ws_path}`);
+        ws.binaryType = "arraybuffer";
+
+        const canvas = document.createElement("canvas");
+        canvas.width = 640;
+        canvas.height = 480;
+        const ctx = canvas.getContext("2d");
+
+        ws.onopen = () => {
+          sentFrames = 0;
+          btn.textContent = "Stop Sharing Camera";
+          btn.className = "stop";
+          statusEl.innerHTML = `<span class="ok">Streaming LIVE as Cam #${reg.camera_id} (${name})</span>`;
+          timer = setInterval(() => {
+            if (!ws || ws.readyState !== WebSocket.OPEN || video.readyState < 2) return;
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            canvas.toBlob((blob) => {
+              if (blob && ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(blob);
+                sentFrames++;
+                if (sentFrames % 10 === 0) {
+                  statusEl.innerHTML = `<span class="ok">Streaming LIVE as Cam #${reg.camera_id} | Sent ${sentFrames} frames</span>`;
+                }
+              }
+            }, "image/jpeg", 0.78);
+          }, Math.round(1000 / fps));
+        };
+
+        ws.onclose = () => stopShare();
+      } catch (err) {
+        statusEl.innerHTML = `<span class="err">Error: ${err.message}</span>`;
+        stopShare();
+      }
+    }
+
+    function stopShare() {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (ws) { try { ws.close(); } catch {} ws = null; }
+      if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+      const btn = document.getElementById("toggle-btn");
+      btn.textContent = "Start Sharing Camera";
+      btn.className = "";
+    }
+  </script>
+</body>
+</html>

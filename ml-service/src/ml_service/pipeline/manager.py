@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import threading
@@ -13,8 +15,10 @@ from urllib.parse import urlparse, urlunparse
 import yaml
 
 import cv2
+import numpy as np
+import psutil
 
-from ml_service.config.models import CameraConfig, ConnectionStatus, CountingZoneConfig
+from ml_service.config.models import CameraConfig, ConnectionStatus, CountingZoneConfig, FramePacket
 from ml_service.ingestion.frame_queue import BoundedLatestFrameQueue
 from ml_service.ingestion.rtsp_worker import CaptureFactory, RtspStreamWorker, default_capture_factory
 from ml_service.pipeline.processor import FrameProcessor
@@ -40,7 +44,7 @@ def mask_rtsp_url(url: str) -> str:
 class _ManagedCamera:
     config: CameraConfig
     queue: BoundedLatestFrameQueue
-    worker: RtspStreamWorker
+    worker: RtspStreamWorker | None
     processor: FrameProcessor
     stop_event: threading.Event
     thread: threading.Thread
@@ -48,6 +52,11 @@ class _ManagedCamera:
     step_once: bool = False
     latest_jpeg: bytes | None = None
     latest_raw_jpeg: bytes | None = None
+    latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=20))
+    frame_times: deque[float] = field(default_factory=lambda: deque(maxlen=20))
+    is_browser: bool = False
+    last_external_frame: datetime | None = None
+    external_frame_count: int = 0
 
 
 class StreamManager:
@@ -181,28 +190,44 @@ class StreamManager:
             self.store.record_history_snapshot(floor_map)
             with self._lock:
                 for cid, managed in self._cameras.items():
-                    h = managed.worker.health_snapshot()
+                    if managed.worker is not None:
+                        h = managed.worker.health_snapshot()
+                        st = h.status.value
+                        lf = h.last_frame_received
+                        dr = h.dropped_frames
+                    else:
+                        is_live = (
+                            managed.last_external_frame is not None
+                            and (datetime.now(timezone.utc) - managed.last_external_frame).total_seconds() < 5.0
+                        )
+                        st = ConnectionStatus.ONLINE.value if is_live else ConnectionStatus.OFFLINE.value
+                        lf = managed.last_external_frame
+                        _, _, dr = managed.queue.stats
                     self.store.upsert_camera_health(
                         camera_id=cid,
-                        status=h.status.value,
-                        last_frame=h.last_frame_received,
-                        dropped_frames=h.dropped_frames,
+                        status=st,
+                        last_frame=lf,
+                        dropped_frames=dr,
                     )
 
     def _start_camera_locked(self, cfg: CameraConfig) -> None:
         queue = BoundedLatestFrameQueue(max_size=cfg.queue_size)
         proc = FrameProcessor(config=cfg, enable_detect=self._enable_detect)
+        is_browser = cfg.rtsp_url.strip().lower().startswith("browser:")
 
-        def _on_alert(_cid: int, msg: str, _proc: FrameProcessor = proc) -> None:
-            if "-> ONLINE" in msg:
-                _proc.reset_on_reconnect()
+        worker: RtspStreamWorker | None = None
+        if not is_browser:
+            def _on_alert(_cid: int, msg: str, _proc: FrameProcessor = proc) -> None:
+                if "-> ONLINE" in msg:
+                    _proc.reset_on_reconnect()
 
-        worker = RtspStreamWorker(
-            config=cfg,
-            queue=queue,
-            capture_factory=self._capture_factory,
-            on_alert=_on_alert,
-        )
+            worker = RtspStreamWorker(
+                config=cfg,
+                queue=queue,
+                capture_factory=self._capture_factory,
+                on_alert=_on_alert,
+            )
+
         stop_event = threading.Event()
         managed = _ManagedCamera(
             config=cfg,
@@ -211,6 +236,7 @@ class StreamManager:
             processor=proc,
             stop_event=stop_event,
             thread=threading.Thread(target=lambda: None),
+            is_browser=is_browser,
         )
         t = threading.Thread(
             target=self._process_loop,
@@ -220,15 +246,40 @@ class StreamManager:
         )
         managed.thread = t
         self._cameras[cfg.camera_id] = managed
-        worker.start()
+        if worker is not None:
+            worker.start()
         t.start()
+
+    def push_external_frame(self, camera_id: int, jpeg_bytes: bytes) -> bool:
+        """Decode an incoming browser JPEG frame and push it into the camera's queue."""
+        with self._lock:
+            managed = self._cameras.get(camera_id)
+            if managed is None:
+                return False
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return False
+        now_utc = datetime.now(timezone.utc)
+        managed.last_external_frame = now_utc
+        managed.external_frame_count += 1
+        managed.queue.push(
+            FramePacket(
+                camera_id=camera_id,
+                frame_index=managed.external_frame_count,
+                captured_at=now_utc,
+                frame=frame,
+            )
+        )
+        return True
 
     def _stop_camera_locked(self, camera_id: int) -> None:
         managed = self._cameras.pop(camera_id, None)
         if managed is None:
             return
         managed.stop_event.set()
-        managed.worker.stop(timeout=3.0)
+        if managed.worker is not None:
+            managed.worker.stop(timeout=3.0)
         if managed.thread.is_alive():
             managed.thread.join(timeout=3.0)
 
@@ -248,6 +299,8 @@ class StreamManager:
                 render=True,
                 paused=managed.paused,
             )
+            managed.latencies_ms.append(res.latency_ms)
+            managed.frame_times.append(time.monotonic())
             if res.events and self.store is not None:
                 self.store.record_events(res.events)
             ok_raw, buf_raw = cv2.imencode(".jpg", packet.frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -271,11 +324,28 @@ class StreamManager:
             for cid, cfg in sorted(self._configs.items()):
                 managed = self._cameras.get(cid)
                 if managed is not None:
-                    h = managed.worker.health_snapshot()
+                    if managed.worker is not None:
+                        h = managed.worker.health_snapshot()
+                        status = h.status.value
+                        dropped = h.dropped_frames
+                    else:
+                        is_live = (
+                            managed.last_external_frame is not None
+                            and (datetime.now(timezone.utc) - managed.last_external_frame).total_seconds() < 5.0
+                        )
+                        status = ConnectionStatus.ONLINE.value if is_live else ConnectionStatus.OFFLINE.value
+                        _, _, dropped = managed.queue.stats
                     s = managed.processor.counter.stats
-                    status = h.status.value
-                    dropped = h.dropped_frames
                     latency = round(managed.processor.last_latency_ms, 1)
+                    avg_latency = round(
+                        sum(managed.latencies_ms) / len(managed.latencies_ms), 1
+                    ) if managed.latencies_ms else 0.0
+                    if len(managed.frame_times) >= 2:
+                        span = managed.frame_times[-1] - managed.frame_times[0]
+                        actual_fps = round((len(managed.frame_times) - 1) / span, 1) if span > 0 else 0.0
+                    else:
+                        actual_fps = 0.0
+                    core_load_pct = round(min(100.0 * (psutil.cpu_count() or 1), (avg_latency * actual_fps) / 10.0), 1)
                     zones_stats = [
                         {
                             "zone_id": zs.zone_id,
@@ -292,6 +362,9 @@ class StreamManager:
                     status = "DISABLED" if not cfg.is_active else ConnectionStatus.OFFLINE.value
                     dropped = 0
                     latency = 0.0
+                    avg_latency = 0.0
+                    actual_fps = 0.0
+                    core_load_pct = 0.0
                     zones_stats = []
                     in_cnt = out_cnt = occ = curr_in = curr_out = in_frame = 0
 
@@ -315,6 +388,9 @@ class StreamManager:
                         "paused": managed.paused if managed is not None else False,
                         "dropped_frames": dropped,
                         "latency_ms": latency,
+                        "avg_latency_ms": avg_latency,
+                        "actual_fps": actual_fps,
+                        "core_load_pct": core_load_pct,
                         "in_frame": in_frame,
                         "entries": in_cnt,
                         "exits": out_cnt,
@@ -326,6 +402,56 @@ class StreamManager:
                     }
                 )
             return items
+
+    def get_compute_metrics(self) -> dict[str, Any]:
+        """Return live system CPU/RAM and per-camera compute utilization."""
+        proc = psutil.Process()
+        mem_rss_mb = round(proc.memory_info().rss / (1024 * 1024), 1)
+        vm = psutil.virtual_memory()
+        cpu_pct = round(psutil.cpu_percent(interval=None), 1)
+        cpu_cores = psutil.cpu_count(logical=True) or 4
+
+        cams = self.list_cameras()
+        total_actual_fps = round(sum(c["actual_fps"] for c in cams), 1)
+        active_latencies = [c["avg_latency_ms"] for c in cams if c["avg_latency_ms"] > 0]
+        mean_latency = round(sum(active_latencies) / len(active_latencies), 1) if active_latencies else 0.0
+
+        # Estimate max simultaneous cameras on this machine from measured per-frame latency
+        est_max_fps = round((1000.0 / mean_latency) * 0.85, 1) if mean_latency > 0 else 0.0
+        avg_target_fps = (
+            sum(c["inference_fps"] for c in cams) / len(cams)
+            if cams
+            else 10.0
+        )
+        est_max_cams = int(est_max_fps // max(1.0, avg_target_fps)) if est_max_fps > 0 else 0
+
+        return {
+            "cpu_percent": cpu_pct,
+            "cpu_cores": cpu_cores,
+            "process_ram_mb": mem_rss_mb,
+            "system_ram_used_gb": round(vm.used / (1024 ** 3), 2),
+            "system_ram_total_gb": round(vm.total / (1024 ** 3), 2),
+            "system_ram_percent": round(vm.percent, 1),
+            "accelerator": "CPU",
+            "total_actual_fps": total_actual_fps,
+            "mean_latency_ms": mean_latency,
+            "est_max_fps_this_host": est_max_fps,
+            "est_max_cams_this_host": est_max_cams,
+            "cameras": [
+                {
+                    "camera_id": c["camera_id"],
+                    "camera_name": c["camera_name"],
+                    "model_name": c["model_name"],
+                    "imgsz": c["imgsz"],
+                    "target_fps": c["inference_fps"],
+                    "actual_fps": c["actual_fps"],
+                    "avg_latency_ms": c["avg_latency_ms"],
+                    "core_load_pct": c["core_load_pct"],
+                    "status": c["status"],
+                }
+                for c in cams
+            ],
+        }
 
     def get_occupancy_summary(self) -> dict[str, Any]:
         cams = self.list_cameras()

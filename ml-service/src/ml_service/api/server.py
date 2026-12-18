@@ -6,9 +6,10 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+import threading
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -50,13 +51,38 @@ class PauseRequest(BaseModel):
     paused: bool
 
 
+class BrowserRegisterRequest(BaseModel):
+    camera_name: str = "Browser Cam"
+    floor_id: int = 1
+    inference_fps: float = Field(default=10.0, gt=0.0)
+    anchor: Literal["foot", "center", "torso"] = "center"
+    device_id: str = ""
+
+
 def create_app(manager: StreamManager) -> FastAPI:
+    shutdown_flag = threading.Event()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        loop = asyncio.get_running_loop()
+        prev_handler = loop.get_exception_handler()
+
+        def _quiet_winerror_handler(lp: asyncio.AbstractEventLoop, ctx: dict) -> None:
+            exc = ctx.get("exception")
+            if isinstance(exc, ConnectionResetError):
+                return
+            if prev_handler is not None:
+                prev_handler(lp, ctx)
+            else:
+                lp.default_exception_handler(ctx)
+
+        loop.set_exception_handler(_quiet_winerror_handler)
+        shutdown_flag.clear()
         manager.load_and_start()
         try:
             yield
         finally:
+            shutdown_flag.set()
             manager.stop_all()
 
     app = FastAPI(title="Mall Occupancy Config Portal", version="2.0", lifespan=lifespan)
@@ -64,6 +90,41 @@ def create_app(manager: StreamManager) -> FastAPI:
     @app.get("/api/cameras")
     def list_cameras():
         return {"cameras": manager.list_cameras()}
+
+    @app.post("/api/cameras/register-browser")
+    def register_browser_camera(req: BrowserRegisterRequest):
+        existing = manager.list_cameras()
+        source_tag = f"browser:{req.device_id.strip()}" if req.device_id.strip() else ""
+        match = (
+            next((c for c in existing if c["rtsp_url_masked"] == source_tag), None)
+            if source_tag
+            else None
+        )
+        cid = match["camera_id"] if match else (max((c["camera_id"] for c in existing), default=100) + 1)
+        prev_zones = manager._configs[cid].zones if cid in manager._configs else []
+        cfg = CameraConfig(
+            camera_id=cid,
+            mall_id=1,
+            floor_id=req.floor_id,
+            camera_name=req.camera_name,
+            rtsp_url=source_tag or f"browser:{cid}",
+            is_active=True,
+            inference_fps=req.inference_fps,
+            anchor=req.anchor,
+            zones=prev_zones,
+        )
+        manager.add_or_update_camera(cfg, persist=True)
+        return {"camera_id": cid, "ws_path": f"/ws/ingest/{cid}"}
+
+    @app.websocket("/ws/ingest/{camera_id}")
+    async def ws_ingest(websocket: WebSocket, camera_id: int):
+        await websocket.accept()
+        try:
+            while not shutdown_flag.is_set():
+                data = await websocket.receive_bytes()
+                manager.push_external_frame(camera_id, data)
+        except (WebSocketDisconnect, ConnectionResetError, RuntimeError):
+            pass
 
     @app.post("/api/cameras")
     def create_camera(req: CameraUpsertRequest):
@@ -169,7 +230,7 @@ def create_app(manager: StreamManager) -> FastAPI:
     @app.get("/api/cameras/{camera_id}/stream")
     async def stream_camera(camera_id: int):
         async def frame_gen():
-            while True:
+            while not shutdown_flag.is_set():
                 jpeg = manager.get_snapshot_jpeg(camera_id, raw=False)
                 if jpeg is not None:
                     yield (
@@ -186,6 +247,10 @@ def create_app(manager: StreamManager) -> FastAPI:
     @app.get("/api/occupancy")
     def get_occupancy():
         return manager.get_occupancy_summary()
+
+    @app.get("/api/compute")
+    def get_compute():
+        return manager.get_compute_metrics()
 
     @app.get("/api/events")
     def get_events(limit: int = 100, floor_id: int | None = None, camera_id: int | None = None):
@@ -226,7 +291,48 @@ def create_app(manager: StreamManager) -> FastAPI:
         def index():
             return FileResponse(str(STATIC_DIR / "index.html"))
 
+        @app.get("/cam-sender")
+        def cam_sender():
+            return FileResponse(str(STATIC_DIR / "cam_sender.html"))
+
     return app
+
+
+def _ensure_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    cert_file = cert_dir / "server.crt"
+    key_file = cert_dir / "server.key"
+    if cert_file.exists() and key_file.exists():
+        return cert_file, key_file
+
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "mall-occupancy-local")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=365))
+        .sign(key, hashes.SHA256())
+    )
+    key_file.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return cert_file, key_file
 
 
 def main() -> None:
@@ -235,6 +341,7 @@ def main() -> None:
     parser.add_argument("--db", type=Path, default=Path("data/mall_occupancy.db"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--https", action="store_true", help="Serve with self-signed HTTPS for LAN browser camera sharing")
     parser.add_argument("--no-detect", action="store_true")
     args = parser.parse_args()
 
@@ -244,7 +351,11 @@ def main() -> None:
         db_path=args.db,
     )
     app = create_app(mgr)
-    uvicorn.run(app, host=args.host, port=args.port)
+    ssl_kwargs = {}
+    if args.https:
+        cert, key = _ensure_self_signed_cert(Path("data/certs"))
+        ssl_kwargs = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
+    uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=2, **ssl_kwargs)
 
 
 if __name__ == "__main__":

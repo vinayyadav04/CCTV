@@ -33,10 +33,11 @@ async function fetchState() {
       <td><code>${c.rtsp_url_masked}</code></td>
       <td><span class="badge ${badgeCls}">${c.status}</span></td>
       <td>${c.model_name} @ ${c.inference_fps} FPS</td>
+      <td>${c.avg_latency_ms || 0}ms | ${c.actual_fps || 0} FPS</td>
       <td><span class="c-green">${c.entries}</span> / <span class="c-red">${c.exits}</span> / <span class="c-amber">${c.occupancy}</span></td>
       <td class="actions">
         <button class="primary" onclick="openLiveModal(${c.camera_id})">Live View</button>
-        <button onclick="openGateModal(${c.camera_id})">Gates (${c.zones.length})</button>
+        <button onclick="openGateModal(${c.camera_id})">Draw Lines (${c.zones.length})</button>
         <button onclick="openCameraModal(${c.camera_id})">Edit</button>
         <button onclick="toggleActive(${c.camera_id}, ${!c.is_active})">${c.is_active ? "Disable" : "Enable"}</button>
         <button class="danger" onclick="deleteCamera(${c.camera_id})">Delete</button>
@@ -76,6 +77,13 @@ async function closeLiveModal() {
   liveCamId = null;
   document.getElementById("live-stream-img").src = "";
   closeModal("live-modal");
+}
+
+function openGatesFromLive() {
+  const cid = liveCamId;
+  if (cid === null) return;
+  closeLiveModal();
+  openGateModal(cid);
 }
 
 async function toggleLivePause() {
@@ -372,10 +380,138 @@ let activeTab = "live";
 function switchTab(tab) {
   activeTab = tab;
   document.getElementById("tab-live").style.display = tab === "live" ? "block" : "none";
+  document.getElementById("tab-grid").style.display = tab === "grid" ? "block" : "none";
   document.getElementById("tab-history").style.display = tab === "history" ? "block" : "none";
-  document.getElementById("tab-btn-live").className = tab === "live" ? "primary" : "";
-  document.getElementById("tab-btn-history").className = tab === "history" ? "primary" : "";
+  document.getElementById("tab-compute").style.display = tab === "compute" ? "block" : "none";
+  document.getElementById("tab-btn-live").className = tab === "live" ? "tab-link primary" : "tab-link";
+  document.getElementById("tab-btn-grid").className = tab === "grid" ? "tab-link primary" : "tab-link";
+  document.getElementById("tab-btn-history").className = tab === "history" ? "tab-link primary" : "tab-link";
+  document.getElementById("tab-btn-compute").className = tab === "compute" ? "tab-link primary" : "tab-link";
+  if (tab === "grid") {
+    renderLiveGrid(true);
+  } else {
+    // Release MJPEG connections when leaving the multi-cam grid
+    document.getElementById("live-grid-container").innerHTML = "";
+  }
   if (tab === "history") fetchHistory();
+  if (tab === "compute") { fetchCompute(); recalcCompute(); }
+}
+
+let lastGridCamIds = "";
+
+function renderLiveGrid(forceRebuild = false) {
+  const container = document.getElementById("live-grid-container");
+  const cols = Number(document.getElementById("grid-cols").value) || 2;
+  container.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+
+  const activeCams = cameras.filter(c => c.is_active);
+  const idsKey = activeCams.map(c => c.camera_id).join(",");
+
+  if (forceRebuild || idsKey !== lastGridCamIds) {
+    lastGridCamIds = idsKey;
+    if (!activeCams.length) {
+      container.innerHTML = `<div class="card" style="color:var(--muted)">No active cameras. Add or enable cameras first.</div>`;
+      return;
+    }
+    container.innerHTML = activeCams.map(c => `
+      <div class="card" style="padding:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <div><strong>${c.camera_name}</strong> <span style="color:var(--muted); font-size:12px;">(#${c.camera_id} · Floor ${c.floor_id})</span></div>
+          <span id="grid-status-${c.camera_id}" class="badge ${c.status === "ONLINE" ? "b-online" : "b-offline"}">${c.status}</span>
+        </div>
+        <img src="/api/cameras/${c.camera_id}/stream?t=${Date.now()}" style="width:100%; border-radius:6px; background:#000; min-height:200px; object-fit:contain;" />
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; font-size:12px;">
+          <div id="grid-counts-${c.camera_id}">
+            IN: <span class="c-green">${c.entries}</span> | OUT: <span class="c-red">${c.exits}</span> | Occ: <span class="c-amber">${c.occupancy}</span> | ${c.avg_latency_ms || 0}ms
+          </div>
+          <div class="actions">
+            <button id="grid-pause-${c.camera_id}" onclick="toggleCamPause(${c.camera_id})">${c.paused ? "Play" : "Pause"}</button>
+            <button onclick="stepCam(${c.camera_id})">+1</button>
+            <button onclick="openGateModal(${c.camera_id})">Lines</button>
+          </div>
+        </div>
+      </div>
+    `).join("");
+    return;
+  }
+
+  // Update stats badges without reloading the <img> MJPEG streams
+  for (const c of activeCams) {
+    const stEl = document.getElementById(`grid-status-${c.camera_id}`);
+    const cntEl = document.getElementById(`grid-counts-${c.camera_id}`);
+    const pEl = document.getElementById(`grid-pause-${c.camera_id}`);
+    if (stEl) {
+      stEl.textContent = c.status;
+      stEl.className = `badge ${c.status === "ONLINE" ? "b-online" : "b-offline"}`;
+    }
+    if (cntEl) {
+      cntEl.innerHTML = `IN: <span class="c-green">${c.entries}</span> | OUT: <span class="c-red">${c.exits}</span> | Occ: <span class="c-amber">${c.occupancy}</span> | ${c.avg_latency_ms || 0}ms`;
+    }
+    if (pEl) {
+      pEl.textContent = c.paused ? "Play" : "Pause";
+    }
+  }
+}
+
+async function toggleCamPause(camId) {
+  const c = cameras.find(x => x.camera_id === camId);
+  const nextPaused = !(c && c.paused);
+  await fetch(`/api/cameras/${camId}/pause`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paused: nextPaused }),
+  });
+  await fetchState();
+}
+
+async function stepCam(camId) {
+  await fetch(`/api/cameras/${camId}/step`, { method: "POST" });
+  await fetchState();
+}
+
+async function fetchCompute() {
+  const res = await fetch("/api/compute");
+  const d = await res.json();
+  document.getElementById("cmp-cpu").textContent = `${d.cpu_percent}% (${d.cpu_cores}c)`;
+  document.getElementById("cmp-ram").textContent = `${d.process_ram_mb} MB`;
+  document.getElementById("cmp-fps").textContent = `${d.total_actual_fps} FPS`;
+  document.getElementById("cmp-cap").textContent = `${d.est_max_cams_this_host} cams (~${d.mean_latency_ms}ms)`;
+
+  const tbody = document.getElementById("compute-tbody");
+  tbody.innerHTML = (d.cameras || []).length
+    ? d.cameras.map(c => `<tr>
+        <td><strong>${c.camera_name}</strong> (#${c.camera_id})</td>
+        <td>${c.model_name} @ ${c.imgsz}px</td>
+        <td>${c.target_fps} / <strong>${c.actual_fps}</strong> FPS</td>
+        <td>${c.avg_latency_ms} ms</td>
+        <td>${c.core_load_pct}%</td>
+        <td>${c.status}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="6" style="color:var(--muted)">No cameras configured yet.</td></tr>`;
+}
+
+function recalcCompute() {
+  const cams = Math.max(1, Number(document.getElementById("calc-cams").value) || 1);
+  const fps = Math.max(1, Number(document.getElementById("calc-fps").value) || 1);
+  const model = document.getElementById("calc-model").value;
+  const mbps = Math.max(0.5, Number(document.getElementById("calc-mbps").value) || 2.5);
+
+  const totalFps = cams * fps;
+  const l4Throughput = model === "yolo26s" ? 170 : (model === "11n-head" ? 320 : 300);
+  const l4Gpus = Math.max(1, Math.ceil(totalFps / l4Throughput));
+  const servers = Math.max(1, Math.ceil(l4Gpus / 4));
+  const cpuCores = servers * 16;
+  const ramGb = servers * 64;
+  const bwMbps = Math.round(cams * mbps);
+  const estInrLakhs = (servers * 3.0 + l4Gpus * 2.5).toFixed(1);
+
+  document.getElementById("calc-output").innerHTML = `
+    <div class="card"><div class="kpi-label">Total Inference</div><div class="kpi-val c-green" style="font-size:20px">${totalFps} FPS</div></div>
+    <div class="card"><div class="kpi-label">LAN Bandwidth</div><div class="kpi-val" style="font-size:20px">${bwMbps} Mbps</div></div>
+    <div class="card"><div class="kpi-label">NVIDIA L4 GPUs</div><div class="kpi-val c-amber" style="font-size:20px">${l4Gpus}× L4</div></div>
+    <div class="card"><div class="kpi-label">Edge CPU / RAM</div><div class="kpi-val" style="font-size:18px">${cpuCores}c / ${ramGb} GB</div></div>
+    <div class="card"><div class="kpi-label">Est. Hardware</div><div class="kpi-val c-green" style="font-size:18px">~₹${estInrLakhs}L</div></div>
+  `;
 }
 
 async function fetchHistory() {
@@ -401,8 +537,9 @@ async function fetchHistory() {
   evBody.innerHTML = (ev.events || []).length
     ? ev.events.map(e => {
         const cls = (e.EventType === "ENTRY" || e.EventType === "TRANSFER_IN") ? "b-online" : "b-offline";
+        const localTime = new Date(e.EventTimestamp).toLocaleString();
         return `<tr>
-          <td>${e.EventTimestamp}</td>
+          <td>${localTime}</td>
           <td>Cam ${e.CameraId}</td>
           <td>Floor ${e.FloorId}</td>
           <td>Zone ${e.ZoneId}</td>
@@ -414,8 +551,16 @@ async function fetchHistory() {
     : `<tr><td colspan="7" style="color:var(--muted)">No counting events recorded yet.</td></tr>`;
 }
 
-fetchState();
+if (window.location.hash === "#grid") {
+  switchTab("grid");
+} else if (window.location.hash === "#history") {
+  switchTab("history");
+} else if (window.location.hash === "#compute") {
+  switchTab("compute");
+}
+fetchState().then(() => { if (activeTab === "grid") renderLiveGrid(true); });
 setInterval(() => {
-  fetchState();
+  fetchState().then(() => { if (activeTab === "grid") renderLiveGrid(false); });
   if (activeTab === "history") fetchHistory();
+  if (activeTab === "compute") fetchCompute();
 }, 2000);

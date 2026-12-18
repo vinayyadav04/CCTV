@@ -19,10 +19,10 @@
     .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
     .kpi-val { font-size: 28px; font-weight: 700; margin-top: 6px; }
     .c-green { color: var(--green); } .c-red { color: var(--red); } .c-amber { color: var(--amber); }
-    button { cursor: pointer; border: 1px solid var(--border); background: #262b33; color: var(--text); padding: 7px 12px; border-radius: 6px; font-size: 13px; }
-    button:hover { background: #313742; }
-    button.primary { background: var(--blue); border-color: var(--blue); font-weight: 600; }
-    button.primary:hover { background: #2563eb; }
+    button, .tab-link { cursor: pointer; border: 1px solid var(--border); background: #262b33; color: var(--text); padding: 7px 12px; border-radius: 6px; font-size: 13px; text-decoration: none; display: inline-block; }
+    button:hover, .tab-link:hover { background: #313742; }
+    button.primary, .tab-link.primary { background: var(--blue); border-color: var(--blue); font-weight: 600; }
+    button.primary:hover, .tab-link.primary:hover { background: #2563eb; }
     button.danger { background: #7f1d1d; border-color: #991b1b; }
     table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
     th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -50,10 +50,15 @@
   <header>
     <div style="display:flex; align-items:center; gap:16px;">
       <h1>Mall Occupancy Portal</h1>
-      <button id="tab-btn-live" class="primary" onclick="switchTab('live')">Live Cameras &amp; Gates</button>
-      <button id="tab-btn-history" onclick="switchTab('history')">Events &amp; History (SQL)</button>
+      <a id="tab-btn-live" class="tab-link primary" href="#live" onclick="switchTab('live')">Live Cameras &amp; Gates</a>
+      <a id="tab-btn-grid" class="tab-link" href="#grid" onclick="switchTab('grid')">Multi-Cam Live Grid</a>
+      <a id="tab-btn-history" class="tab-link" href="#history" onclick="switchTab('history')">Events &amp; History (SQL)</a>
+      <a id="tab-btn-compute" class="tab-link" href="#compute" onclick="switchTab('compute')">Compute &amp; Calculator</a>
     </div>
-    <button class="primary" onclick="openCameraModal()">+ Add Camera</button>
+    <div style="display:flex; gap:10px; align-items:center;">
+      <a class="tab-link" href="/cam-sender" target="_blank">Share Device Camera</a>
+      <button class="primary" onclick="openCameraModal()">+ Add Camera</button>
+    </div>
   </header>
 
   <main>
@@ -68,11 +73,26 @@
     <table>
       <thead>
         <tr>
-          <th>ID</th><th>Name</th><th>Floor</th><th>RTSP URL</th><th>Status</th><th>Model / FPS</th><th>IN / OUT / Occ</th><th>Actions</th>
+          <th>ID</th><th>Name</th><th>Floor</th><th>RTSP URL</th><th>Status</th><th>Model / FPS</th><th>Compute</th><th>IN / OUT / Occ</th><th>Actions</th>
         </tr>
       </thead>
       <tbody id="camera-tbody"></tbody>
     </table>
+    </div>
+
+    <div id="tab-grid" style="display:none;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+        <h3 style="margin:0;">Multi-Camera Live Wall</h3>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <label style="margin:0;">Columns:</label>
+          <select id="grid-cols" style="width:90px;" onchange="renderLiveGrid(true)">
+            <option value="2" selected>2 Cols</option>
+            <option value="3">3 Cols</option>
+            <option value="1">1 Col</option>
+          </select>
+        </div>
+      </div>
+      <div id="live-grid-container" style="display:grid; grid-template-columns:repeat(2, 1fr); gap:14px;"></div>
     </div>
 
     <div id="tab-history" style="display:none;">
@@ -95,6 +115,39 @@
         <thead><tr><th>Timestamp</th><th>Camera</th><th>Floor</th><th>Zone</th><th>Track ID</th><th>Event Type</th><th>Event ID</th></tr></thead>
         <tbody id="events-tbody"></tbody>
       </table>
+    </div>
+
+    <div id="tab-compute" style="display:none;">
+      <div class="kpis">
+        <div class="card"><div class="kpi-label">Host CPU Usage</div><div id="cmp-cpu" class="kpi-val c-amber">0%</div></div>
+        <div class="card"><div class="kpi-label">ML Process RAM</div><div id="cmp-ram" class="kpi-val">0 MB</div></div>
+        <div class="card"><div class="kpi-label">Total Actual FPS</div><div id="cmp-fps" class="kpi-val c-green">0</div></div>
+        <div class="card"><div class="kpi-label">Est. Host Capacity</div><div id="cmp-cap" class="kpi-val">0 cams</div></div>
+      </div>
+
+      <h3 style="margin:12px 0 8px;">Live Per-Camera Compute</h3>
+      <table style="margin-bottom:22px;">
+        <thead><tr><th>Camera</th><th>Model @ Size</th><th>Target / Actual FPS</th><th>Avg Latency</th><th>Core Load %</th><th>Status</th></tr></thead>
+        <tbody id="compute-tbody"></tbody>
+      </table>
+
+      <div class="card">
+        <h3 style="margin:0 0 12px;">Interactive Multi-Camera Compute &amp; Sizing Calculator</h3>
+        <div class="grid-2" style="grid-template-columns: repeat(4, 1fr); margin-bottom:14px;">
+          <div><label>Cameras</label><input id="calc-cams" type="number" value="100" min="1" oninput="recalcCompute()" /></div>
+          <div><label>FPS per Camera</label><input id="calc-fps" type="number" value="5" min="1" max="30" oninput="recalcCompute()" /></div>
+          <div>
+            <label>Model</label>
+            <select id="calc-model" onchange="recalcCompute()">
+              <option value="yolo26n">YOLO26n (~300 FPS / L4)</option>
+              <option value="yolo26s">YOLO26s (~170 FPS / L4)</option>
+              <option value="11n-head">11n-head (~320 FPS / L4)</option>
+            </select>
+          </div>
+          <div><label>Substream Mbps/Cam</label><input id="calc-mbps" type="number" value="2.5" step="0.5" min="0.5" oninput="recalcCompute()" /></div>
+        </div>
+        <div id="calc-output" class="grid-2" style="grid-template-columns: repeat(5, 1fr); gap:10px;"></div>
+      </div>
     </div>
   </main>
 
@@ -188,6 +241,7 @@
         <h3 id="live-modal-title" style="margin:0">Live Stream</h3>
         <div style="display:flex; gap:8px; align-items:center;">
           <span id="live-counts-badge" class="status-msg" style="margin:0; font-weight:600;"></span>
+          <button onclick="openGatesFromLive()">Draw / Edit Lines</button>
           <button id="live-pause-btn" class="primary" onclick="toggleLivePause()">Pause</button>
           <button onclick="stepLiveCamera()">+1 Frame</button>
           <button onclick="closeLiveModal()">Close</button>

@@ -2,6 +2,7 @@ from pathlib import Path
 import time
 
 from fastapi.testclient import TestClient
+import cv2
 import numpy as np
 
 from ml_service.api.server import create_app
@@ -100,8 +101,39 @@ def test_config_api_crud_hot_reload_and_snapshot(tmp_path: Path) -> None:
         assert res.status_code == 200
         assert res.json()["zones"] == 1
 
-        # 6. Occupancy summary & delete
+        # 6. Occupancy summary, compute metrics & delete
         occ = client.get("/api/occupancy").json()
         assert occ["total_cameras"] == 1
+        cmp = client.get("/api/compute").json()
+        assert cmp["cpu_cores"] >= 1
+        assert len(cmp["cameras"]) == 1
         assert client.delete(f"/api/cameras/{cid}").status_code == 200
         assert client.get("/api/cameras").json()["cameras"] == []
+
+
+def test_browser_websocket_ingest(tmp_path: Path) -> None:
+    mgr = StreamManager(config_path=tmp_path / "cams.yaml", enable_detect=False)
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/cameras/register-browser",
+            json={"camera_name": "Teammate Phone", "floor_id": 1, "inference_fps": 10},
+        ).json()
+        cid = reg["camera_id"]
+
+        ok, buf = cv2.imencode(".jpg", np.zeros((120, 160, 3), dtype=np.uint8))
+        assert ok is True
+        with client.websocket_connect(reg["ws_path"]) as ws:
+            ws.send_bytes(buf.tobytes())
+            deadline = time.monotonic() + 2.0
+            got_snap = False
+            while time.monotonic() < deadline:
+                if client.get(f"/api/cameras/{cid}/snapshot").status_code == 200:
+                    got_snap = True
+                    break
+                time.sleep(0.05)
+            assert got_snap is True
+
+        cams = client.get("/api/cameras").json()["cameras"]
+        assert cams[0]["status"] == "ONLINE"
