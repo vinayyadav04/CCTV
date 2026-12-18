@@ -41,6 +41,7 @@ class CameraConfig(BaseModel):
     floor_id: int
     camera_name: str
     rtsp_url: str
+    is_active: bool = True
     camera_location: str = ""
     camera_role: Literal["ENTRANCE", "INTER_FLOOR", "CORRIDOR"] = "ENTRANCE"
     resolution: str = "1280x720"

@@ -32,8 +32,8 @@ CaptureFactory = Callable[[str], VideoCaptureProtocol]
 
 
 def default_capture_factory(source: str) -> VideoCaptureProtocol:
-    """Open an RTSP stream or local webcam index (e.g. '0' or 'webcam:0')."""
-    normalized = source.strip()
+    """Open an RTSP stream, local webcam ('0' / 'webcam:0'), or local video file."""
+    normalized = source.strip().strip('"')
     if normalized.startswith("webcam:"):
         normalized = normalized.split(":", 1)[1].strip()
     if normalized.isdigit():
@@ -43,9 +43,11 @@ def default_capture_factory(source: str) -> VideoCaptureProtocol:
             cap.release()
             cap = cv2.VideoCapture(cam_idx)
         return cap
+    if os.path.isfile(normalized):
+        return cv2.VideoCapture(normalized)
 
     os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
-    cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+    cap = cv2.VideoCapture(normalized, cv2.CAP_FFMPEG)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
 
@@ -122,6 +124,8 @@ class RtspStreamWorker:
     def _run_loop(self) -> None:
         backoff = self._config.reconnect_initial_sec
         sample_interval = 1.0 / self._config.inference_fps
+        is_local_file = os.path.isfile(self._config.rtsp_url.strip().strip('"'))
+        file_frame_delay = 1.0 / max(1, self._config.frame_rate)
 
         while not self._stop_event.is_set():
             cap: VideoCaptureProtocol | None = None
@@ -140,6 +144,11 @@ class RtspStreamWorker:
                     ok, frame = cap.read()
                     now_mono = time.monotonic()
                     if not ok or frame is None:
+                        if is_local_file and hasattr(cap, "set"):
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            last_ok_mono = now_mono
+                            time.sleep(0.02)
+                            continue
                         consecutive_errors += 1
                         with self._lock:
                             self._decode_errors += 1
@@ -168,6 +177,9 @@ class RtspStreamWorker:
                         with self._lock:
                             self._sampled_frames += 1
                             self._last_sampled_at = now_utc
+
+                    if is_local_file:
+                        time.sleep(file_frame_delay)
 
             except Exception as exc:
                 self._set_status(ConnectionStatus.OFFLINE, str(exc))

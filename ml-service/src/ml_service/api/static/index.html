@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mall Occupancy — Camera & Gate Configuration Portal</title>
+  <style>
+    :root {
+      --bg: #121417; --panel: #1c1f24; --border: #2c313a; --text: #eef1f5;
+      --muted: #98a2b3; --green: #32d583; --red: #f97066; --amber: #fdb022; --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; background: var(--panel); border-bottom: 1px solid var(--border); }
+    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; }
+    main { max-width: 1280px; margin: 20px auto; padding: 0 20px; }
+    .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 20px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+    .kpi-val { font-size: 28px; font-weight: 700; margin-top: 6px; }
+    .c-green { color: var(--green); } .c-red { color: var(--red); } .c-amber { color: var(--amber); }
+    button { cursor: pointer; border: 1px solid var(--border); background: #262b33; color: var(--text); padding: 7px 12px; border-radius: 6px; font-size: 13px; }
+    button:hover { background: #313742; }
+    button.primary { background: var(--blue); border-color: var(--blue); font-weight: 600; }
+    button.primary:hover { background: #2563eb; }
+    button.danger { background: #7f1d1d; border-color: #991b1b; }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+    th { color: var(--muted); font-weight: 600; background: #171a1e; }
+    .badge { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .b-online { background: rgba(50,213,131,0.15); color: var(--green); }
+    .b-offline { background: rgba(249,112,102,0.15); color: var(--red); }
+    .b-disabled { background: rgba(152,162,179,0.15); color: var(--muted); }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.72); display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
+    .modal-backdrop.open { display: flex; }
+    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; width: 100%; max-width: 680px; max-height: 92vh; overflow-y: auto; padding: 20px; }
+    .modal.wide { max-width: 1060px; }
+    .modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input, select { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: #121417; color: var(--text); font-size: 13px; }
+    .gate-layout { display: grid; grid-template-columns: 1fr 310px; gap: 16px; }
+    canvas { width: 100%; background: #000; border-radius: 8px; border: 1px solid var(--border); cursor: crosshair; }
+    .gate-item { background: #14171b; border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    .status-msg { font-size: 12px; margin-top: 8px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex; align-items:center; gap:16px;">
+      <h1>Mall Occupancy Portal</h1>
+      <button id="tab-btn-live" class="primary" onclick="switchTab('live')">Live Cameras &amp; Gates</button>
+      <button id="tab-btn-history" onclick="switchTab('history')">Events &amp; History (SQL)</button>
+    </div>
+    <button class="primary" onclick="openCameraModal()">+ Add Camera</button>
+  </header>
+
+  <main>
+    <div id="tab-live">
+    <div class="kpis">
+      <div class="card"><div class="kpi-label">Current Occupancy</div><div id="kpi-occ" class="kpi-val c-amber">0</div></div>
+      <div class="card"><div class="kpi-label">Total IN</div><div id="kpi-in" class="kpi-val c-green">0</div></div>
+      <div class="card"><div class="kpi-label">Total OUT</div><div id="kpi-out" class="kpi-val c-red">0</div></div>
+      <div class="card"><div class="kpi-label">Online Cameras</div><div id="kpi-online" class="kpi-val">0 / 0</div></div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th><th>Name</th><th>Floor</th><th>RTSP URL</th><th>Status</th><th>Model / FPS</th><th>IN / OUT / Occ</th><th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="camera-tbody"></tbody>
+    </table>
+    </div>
+
+    <div id="tab-history" style="display:none;">
+      <div class="card" style="margin-bottom:16px; display:flex; justify-content:space-between; align-items:center;">
+        <div>
+          <div class="kpi-label">SQLite Database</div>
+          <div id="db-info" style="font-size:13px; margin-top:4px; color:var(--text);">Loading...</div>
+        </div>
+        <button onclick="fetchHistory()">Refresh SQL Data</button>
+      </div>
+
+      <h3 style="margin:12px 0 8px;">Floor Footfall Summary (SQL)</h3>
+      <table style="margin-bottom:20px;">
+        <thead><tr><th>Floor ID</th><th>Total IN</th><th>Total OUT</th><th>Currently Inside</th><th>Net Occupancy</th><th>Total Events</th></tr></thead>
+        <tbody id="footfall-tbody"></tbody>
+      </table>
+
+      <h3 style="margin:12px 0 8px;">Recent CountingEvent Rows (SQL)</h3>
+      <table>
+        <thead><tr><th>Timestamp</th><th>Camera</th><th>Floor</th><th>Zone</th><th>Track ID</th><th>Event Type</th><th>Event ID</th></tr></thead>
+        <tbody id="events-tbody"></tbody>
+      </table>
+    </div>
+  </main>
+
+  <!-- Add / Edit Camera Modal -->
+  <div id="cam-modal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="cam-modal-title" style="margin:0">Add Camera</h3>
+        <button onclick="closeModal('cam-modal')">Close</button>
+      </div>
+      <input type="hidden" id="f-id" />
+      <div class="grid-2">
+        <div><label>Camera Name</label><input id="f-name" placeholder="Main Gate Cam 1" /></div>
+        <div><label>Floor ID</label><input id="f-floor" type="number" value="1" min="1" /></div>
+        <div style="grid-column: span 2">
+          <label>Stream Source (RTSP URL, webcam:0, or local MP4 path)</label>
+          <div style="display:flex; gap:8px;">
+            <input id="f-url" placeholder="rtsp://user:pass@192.168.1.50:554/stream1  or  C:\path\video.mp4" />
+            <input id="f-file" type="file" accept="video/*" style="display:none" onchange="uploadVideoFile(this)" />
+            <button type="button" onclick="document.getElementById('f-file').click()">Upload MP4</button>
+            <button type="button" onclick="testStream()">Test Stream</button>
+          </div>
+          <div id="test-status" class="status-msg"></div>
+          <img id="test-preview" style="display:none; max-width:100%; max-height:180px; margin-top:8px; border-radius:6px;" />
+        </div>
+        <div><label>Inference FPS</label><input id="f-fps" type="number" value="10" step="1" min="1" max="30" /></div>
+        <div>
+          <label>Detection Model</label>
+          <select id="f-model">
+            <option value="yolo26n.pt">YOLO26n (Body - Fast)</option>
+            <option value="yolo26s.pt">YOLO26s (Body - High Accuracy)</option>
+            <option value="hf:wesjos/YOLO-head-detection/11n-head.pt">11n-head (Overhead Head)</option>
+          </select>
+        </div>
+        <div>
+          <label>Tracking Anchor</label>
+          <select id="f-anchor">
+            <option value="torso">Torso (Recommended)</option>
+            <option value="center">Center</option>
+            <option value="foot">Foot</option>
+          </select>
+        </div>
+        <div>
+          <label>Camera Stabilization</label>
+          <select id="f-stab">
+            <option value="AUTO">AUTO (Static + Moving)</option>
+            <option value="NONE">NONE (Fixed Only)</option>
+            <option value="HOMOGRAPHY">HOMOGRAPHY (Always Moving)</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+        <button onclick="closeModal('cam-modal')">Cancel</button>
+        <button class="primary" onclick="saveCamera()">Save &amp; Start Stream</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gate Editor Modal -->
+  <div id="gate-modal" class="modal-backdrop">
+    <div class="modal wide">
+      <div class="modal-header">
+        <h3 id="gate-modal-title" style="margin:0">Configure Gates</h3>
+        <div style="display:flex; gap:8px;">
+          <button id="gate-pause-btn" onclick="toggleGatePause()">Pause</button>
+          <button onclick="stepGateCamera()">+1 Frame</button>
+          <button onclick="refreshSnapshot()">Refresh Snapshot</button>
+          <button onclick="closeModal('gate-modal')">Close</button>
+        </div>
+      </div>
+      <div class="gate-layout">
+        <div>
+          <canvas id="gate-canvas" width="720" height="440"></canvas>
+          <div id="gate-hint" class="status-msg">Click 2 points on the image to draw a new counting gate at any angle.</div>
+        </div>
+        <div>
+          <div id="gate-list" style="max-height:360px; overflow-y:auto;"></div>
+          <div style="display:flex; gap:8px; margin-top:10px;">
+            <button class="danger" onclick="clearAllGates()">Clear All</button>
+            <button class="primary" style="flex:1" onclick="saveGates()">Save &amp; Apply Live</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live View Modal -->
+  <div id="live-modal" class="modal-backdrop">
+    <div class="modal wide">
+      <div class="modal-header">
+        <h3 id="live-modal-title" style="margin:0">Live Stream</h3>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <span id="live-counts-badge" class="status-msg" style="margin:0; font-weight:600;"></span>
+          <button id="live-pause-btn" class="primary" onclick="toggleLivePause()">Pause</button>
+          <button onclick="stepLiveCamera()">+1 Frame</button>
+          <button onclick="closeLiveModal()">Close</button>
+        </div>
+      </div>
+      <img id="live-stream-img" style="width:100%; border-radius:8px; background:#000;" />
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

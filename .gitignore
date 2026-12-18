@@ -17,6 +17,8 @@ dist/
 *.zip
 mall_dataset/
 ml-service/runs/
+ml-service/data/
+ml-service/configs/cameras.site.yaml
 
 # Local simulator binaries & cached downloads
 tools/rtsp-simulator/mediamtx.exe
