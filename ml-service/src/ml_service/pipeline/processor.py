@@ -14,6 +14,8 @@ from ml_service.counting.overlay import draw_camera_pane
 from ml_service.detection.yolo_tracker import CameraYoloTracker
 from ml_service.stabilization.adaptive import AdaptiveStabilizer
 from ml_service.stabilization.homography import HomographyStabilizer
+from ml_service.tracking.global_registry import GlobalTrackerRegistry
+from ml_service.tracking.reid import ReIdEmbedder, TrackEmbeddingCache
 from ml_service.tracking.stitcher import TrackStitcher
 
 logger = logging.getLogger(__name__)
@@ -31,11 +33,23 @@ class ProcessedFrameResult:
 class FrameProcessor:
     """Runs detection, tracking, stitching, adaptive stabilization, and gate counting for one camera."""
 
-    def __init__(self, config: CameraConfig, enable_detect: bool = True) -> None:
+    def __init__(
+        self,
+        config: CameraConfig,
+        enable_detect: bool = True,
+        global_registry: GlobalTrackerRegistry | None = None,
+        reid_embedder: ReIdEmbedder | None = None,
+    ) -> None:
         self.config = config
         self.tracker = CameraYoloTracker(config) if enable_detect else None
         self.stitcher = TrackStitcher(max_age_sec=config.stitch_max_age_sec)
         self.counter = DualLineGateCounter(config)
+        self._global_registry = global_registry
+        self._emb_cache = (
+            TrackEmbeddingCache(embedder=reid_embedder or ReIdEmbedder(), min_hits=config.min_track_hits)
+            if global_registry is not None
+            else None
+        )
         self.trails: dict[int, deque[tuple[float, float]]] = {}
         self.last_latency_ms = 0.0
 
@@ -116,6 +130,18 @@ class FrameProcessor:
         mono = now_mono if now_mono is not None else (captured_at.timestamp() if captured_at else 0.0)
         people = self.stitcher.stitch(raw_people, now_mono=mono, frame=frame)
 
+        if self._global_registry is not None and self._emb_cache is not None:
+            fh, fw = frame.shape[:2]
+            active_ids = {p.tracking_id for p in people}
+            self._emb_cache.prune_camera(self.config.camera_id, active_ids)
+            embeddings = {
+                p.tracking_id: self._emb_cache.update(self.config.camera_id, p.tracking_id, frame, p.bbox)
+                for p in people
+            }
+            people = self._global_registry.assign_global_ids(
+                self.config.camera_id, people, embeddings, (fw, fh), mono
+            )
+
         zone_active = True
         ref_points: dict[int, tuple[float, float]] | None = None
         line_projector = None
@@ -163,6 +189,10 @@ class FrameProcessor:
             zone_active=zone_active,
             ref_points=ref_points,
         )
+        if events:
+            gid_by_local = {p.tracking_id: p.global_track_id for p in people if p.global_track_id is not None}
+            for ev in events:
+                ev.global_track_id = gid_by_local.get(ev.tracking_id)
 
         self._last_people = people
         self._last_ref_points = ref_points

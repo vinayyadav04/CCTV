@@ -78,6 +78,7 @@ class TrackedPerson:
     bbox: tuple[float, float, float, float]
     confidence: float
     foot_point_norm: tuple[float, float]
+    global_track_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -90,6 +91,32 @@ class CountingEvent:
     tracking_id: int
     event_type: str
     timestamp: datetime
+    global_track_id: int | None = None
+
+
+class CameraHomographyConfig(BaseModel):
+    camera_id: int
+    zone_group: str = "default"
+    image_points: list[tuple[float, float]] = Field(min_length=4, max_length=4)
+    floor_points: list[tuple[float, float]] = Field(min_length=4, max_length=4)
+
+
+class CameraLinkConfig(BaseModel):
+    source_camera_id: int
+    target_camera_id: int
+    link_type: Literal["OVERLAPPING", "HANDOFF"] = "HANDOFF"
+    min_travel_sec: float = Field(default=0.0, ge=0.0)
+    max_travel_sec: float = Field(default=25.0, ge=0.0)
+    bidirectional: bool = True
+
+
+class TopologyConfig(BaseModel):
+    links: list[CameraLinkConfig] = Field(default_factory=list)
+    homographies: list[CameraHomographyConfig] = Field(default_factory=list)
+    overlap_floor_dist_thresh: float = Field(default=1.2, gt=0.0)
+    reid_sim_thresh: float = Field(default=0.60, ge=0.0, le=1.0)
+    overlap_reid_sim_thresh: float = Field(default=0.50, ge=0.0, le=1.0)
+    track_ttl_sec: float = Field(default=30.0, gt=0.0)
 
 
 @dataclass(slots=True)

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Any
 
 from ml_service.config.models import CountingEvent
@@ -14,19 +16,59 @@ from ml_service.config.models import CountingEvent
 class SqliteOccupancyStore:
     """Thread-safe SQLite store for CountingEvent, FloorOccupancy, OccupancyHistory, CameraHealth."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, batch_flush_sec: float = 0.2, batch_size: int = 50) -> None:
         self._db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._batch_flush_sec = batch_flush_sec
+        self._batch_size = batch_size
+        self._pending: deque[CountingEvent] = deque()
+        self._batch_lock = threading.Lock()
+        self._batch_stop = threading.Event()
+        self._batch_thread = threading.Thread(
+            target=self._batch_loop,
+            name="sqlite-batch-flusher",
+            daemon=True,
+        )
+        self._batch_thread.start()
 
     @property
     def db_path(self) -> Path:
         return self._db_path
 
+    def enqueue_events(self, events: list[CountingEvent]) -> None:
+        """Queue counting events for asynchronous batched flush."""
+        if not events:
+            return
+        should_flush = False
+        with self._batch_lock:
+            self._pending.extend(events)
+            should_flush = len(self._pending) >= self._batch_size
+        if should_flush:
+            self.flush_events()
+
+    def flush_events(self) -> int:
+        """Flush any queued events to SQLite immediately."""
+        batch: list[CountingEvent] = []
+        with self._batch_lock:
+            while self._pending:
+                batch.append(self._pending.popleft())
+        if not batch:
+            return 0
+        return self.record_events(batch)
+
+    def _batch_loop(self) -> None:
+        while not self._batch_stop.wait(self._batch_flush_sec):
+            self.flush_events()
+
     def close(self) -> None:
+        self._batch_stop.set()
+        if self._batch_thread.is_alive():
+            self._batch_thread.join(timeout=2.0)
+        self.flush_events()
         with self._lock:
             self._conn.close()
 
@@ -42,6 +84,7 @@ class SqliteOccupancyStore:
                     FloorId INTEGER NOT NULL,
                     ZoneId INTEGER NOT NULL,
                     TrackingId INTEGER NOT NULL,
+                    GlobalTrackId INTEGER,
                     EventType TEXT NOT NULL,
                     EventTimestamp TEXT NOT NULL,
                     CreatedAt TEXT NOT NULL
@@ -74,6 +117,9 @@ class SqliteOccupancyStore:
                 );
                 """
             )
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(CountingEvent)").fetchall()}
+            if "GlobalTrackId" not in cols:
+                cur.execute("ALTER TABLE CountingEvent ADD COLUMN GlobalTrackId INTEGER")
             self._conn.commit()
 
     def record_events(self, events: list[CountingEvent]) -> int:
@@ -89,8 +135,8 @@ class SqliteOccupancyStore:
                 cur.execute(
                     """
                     INSERT OR IGNORE INTO CountingEvent
-                        (EventId, CameraId, FloorId, ZoneId, TrackingId, EventType, EventTimestamp, CreatedAt)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (EventId, CameraId, FloorId, ZoneId, TrackingId, GlobalTrackId, EventType, EventTimestamp, CreatedAt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ev.event_id,
@@ -98,6 +144,7 @@ class SqliteOccupancyStore:
                         ev.floor_id,
                         ev.zone_id,
                         ev.tracking_id,
+                        ev.global_track_id,
                         ev.event_type,
                         ts_iso,
                         now_iso,
@@ -179,7 +226,7 @@ class SqliteOccupancyStore:
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT EventId, CameraId, FloorId, ZoneId, TrackingId, EventType, EventTimestamp, CreatedAt
+                SELECT EventId, CameraId, FloorId, ZoneId, TrackingId, GlobalTrackId, EventType, EventTimestamp, CreatedAt
                 FROM CountingEvent
                 {where}
                 ORDER BY EventTimestamp DESC, CreatedAt DESC

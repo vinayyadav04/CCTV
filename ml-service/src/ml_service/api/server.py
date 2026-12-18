@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
-from ml_service.config.models import CameraConfig, CountingZoneConfig
+from ml_service.config.models import CameraConfig, CountingZoneConfig, TopologyConfig
 from ml_service.pipeline.manager import StreamManager
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -125,6 +125,38 @@ def create_app(manager: StreamManager) -> FastAPI:
                 manager.push_external_frame(camera_id, data)
         except (WebSocketDisconnect, ConnectionResetError, RuntimeError):
             pass
+
+    @app.websocket("/ws/grid")
+    async def ws_grid(websocket: WebSocket):
+        """Single multiplexed WebSocket pushing [4B big-endian cam_id][JPEG] for subscribed tiles."""
+        await websocket.accept()
+        subscribed: list[int] = []
+        fps = 4.0
+
+        async def _recv_loop():
+            nonlocal subscribed, fps
+            while not shutdown_flag.is_set():
+                msg = await websocket.receive_json()
+                if isinstance(msg, dict):
+                    if "subscribe" in msg and isinstance(msg["subscribe"], list):
+                        subscribed = [int(x) for x in msg["subscribe"][:24]]
+                    if "fps" in msg:
+                        fps = max(1.0, min(15.0, float(msg["fps"])))
+
+        recv_task = asyncio.create_task(_recv_loop())
+        try:
+            while not shutdown_flag.is_set():
+                interval = 1.0 / max(1.0, fps)
+                for cid in list(subscribed):
+                    jpeg = manager.get_grid_thumbnail_jpeg(cid)
+                    if jpeg is not None:
+                        header = int(cid).to_bytes(4, "big")
+                        await websocket.send_bytes(header + jpeg)
+                await asyncio.sleep(interval)
+        except (WebSocketDisconnect, ConnectionResetError, RuntimeError):
+            pass
+        finally:
+            recv_task.cancel()
 
     @app.post("/api/cameras")
     def create_camera(req: CameraUpsertRequest):
@@ -286,6 +318,14 @@ def create_app(manager: StreamManager) -> FastAPI:
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+        @app.get("/api/topology")
+        def get_topology():
+            return manager.get_topology()
+
+        @app.put("/api/topology")
+        def update_topology(topology: TopologyConfig):
+            return manager.update_topology(topology)
 
         @app.get("/")
         def index():

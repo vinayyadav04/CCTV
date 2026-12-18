@@ -18,11 +18,19 @@ import cv2
 import numpy as np
 import psutil
 
-from ml_service.config.models import CameraConfig, ConnectionStatus, CountingZoneConfig, FramePacket
+from ml_service.config.models import (
+    CameraConfig,
+    ConnectionStatus,
+    CountingZoneConfig,
+    FramePacket,
+    TopologyConfig,
+)
 from ml_service.ingestion.frame_queue import BoundedLatestFrameQueue
 from ml_service.ingestion.rtsp_worker import CaptureFactory, RtspStreamWorker, default_capture_factory
 from ml_service.pipeline.processor import FrameProcessor
 from ml_service.storage.sqlite_store import SqliteOccupancyStore
+from ml_service.tracking.global_registry import GlobalTrackerRegistry
+from ml_service.tracking.reid import ReIdEmbedder
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +65,8 @@ class _ManagedCamera:
     is_browser: bool = False
     last_external_frame: datetime | None = None
     external_frame_count: int = 0
+    last_viewer_at: float = 0.0
+    latest_grid_jpeg: bytes | None = None
 
 
 class StreamManager:
@@ -76,6 +86,10 @@ class StreamManager:
         self._lock = threading.RLock()
         self._cameras: dict[int, _ManagedCamera] = {}
         self._configs: dict[int, CameraConfig] = {}
+        default_reid_model = Path(__file__).resolve().parents[3] / "models" / "osnet_x0_25.onnx"
+        self.reid_embedder = ReIdEmbedder(default_reid_model if default_reid_model.is_file() else None)
+        logger.info("ReID embedder backend: %s", self.reid_embedder.backend)
+        self.global_registry = GlobalTrackerRegistry()
         self.store = SqliteOccupancyStore(db_path) if db_path is not None else None
         self._snapshot_interval = snapshot_interval_sec
         self._snapshot_stop = threading.Event()
@@ -85,6 +99,8 @@ class StreamManager:
         if self._config_path is not None and self._config_path.exists():
             with self._config_path.open("r", encoding="utf-8") as fh:
                 raw = yaml.safe_load(fh) or {}
+            if "topology" in raw and isinstance(raw["topology"], dict):
+                self.global_registry.update_topology(TopologyConfig(**raw["topology"]))
             for item in raw.get("cameras", []):
                 cfg = CameraConfig(**item)
                 self.add_or_update_camera(cfg, persist=False)
@@ -106,17 +122,21 @@ class StreamManager:
                 "cameras": [
                     cfg.model_dump(mode="json")
                     for _, cfg in sorted(self._configs.items())
-                ]
+                ],
+                "topology": self.global_registry.get_topology().model_dump(mode="json"),
             }
         with self._config_path.open("w", encoding="utf-8") as fh:
             yaml.safe_dump(payload, fh, sort_keys=False)
 
     def add_or_update_camera(self, cfg: CameraConfig, persist: bool = True) -> None:
+        old_managed: _ManagedCamera | None = None
         with self._lock:
-            self._stop_camera_locked(cfg.camera_id)
+            old_managed = self._detach_camera_locked(cfg.camera_id)
             self._configs[cfg.camera_id] = cfg
             if cfg.is_active:
                 self._start_camera_locked(cfg)
+        if old_managed is not None:
+            self._join_detached_camera(old_managed)
         if persist:
             self.save_config()
 
@@ -146,10 +166,13 @@ class StreamManager:
         return True
 
     def remove_camera(self, camera_id: int, persist: bool = True) -> bool:
+        old_managed: _ManagedCamera | None = None
         with self._lock:
             existed = camera_id in self._configs
-            self._stop_camera_locked(camera_id)
+            old_managed = self._detach_camera_locked(camera_id)
             self._configs.pop(camera_id, None)
+        if old_managed is not None:
+            self._join_detached_camera(old_managed)
         if persist and existed:
             self.save_config()
         return existed
@@ -175,9 +198,14 @@ class StreamManager:
         self._snapshot_stop.set()
         if self._snapshot_thread and self._snapshot_thread.is_alive():
             self._snapshot_thread.join(timeout=2.0)
+        detached: list[_ManagedCamera] = []
         with self._lock:
             for cid in list(self._cameras.keys()):
-                self._stop_camera_locked(cid)
+                m = self._detach_camera_locked(cid)
+                if m is not None:
+                    detached.append(m)
+        for m in detached:
+            self._join_detached_camera(m)
         if self.store is not None:
             self.store.close()
 
@@ -212,7 +240,12 @@ class StreamManager:
 
     def _start_camera_locked(self, cfg: CameraConfig) -> None:
         queue = BoundedLatestFrameQueue(max_size=cfg.queue_size)
-        proc = FrameProcessor(config=cfg, enable_detect=self._enable_detect)
+        proc = FrameProcessor(
+            config=cfg,
+            enable_detect=self._enable_detect,
+            global_registry=self.global_registry,
+            reid_embedder=self.reid_embedder,
+        )
         is_browser = cfg.rtsp_url.strip().lower().startswith("browser:")
 
         worker: RtspStreamWorker | None = None
@@ -273,11 +306,15 @@ class StreamManager:
         )
         return True
 
-    def _stop_camera_locked(self, camera_id: int) -> None:
+    def _detach_camera_locked(self, camera_id: int) -> _ManagedCamera | None:
         managed = self._cameras.pop(camera_id, None)
         if managed is None:
-            return
+            return None
         managed.stop_event.set()
+        return managed
+
+    @staticmethod
+    def _join_detached_camera(managed: _ManagedCamera) -> None:
         if managed.worker is not None:
             managed.worker.stop(timeout=3.0)
         if managed.thread.is_alive():
@@ -292,31 +329,53 @@ class StreamManager:
             if packet is None:
                 continue
             managed.step_once = False
+            is_viewed = (
+                managed.latest_raw_jpeg is None
+                or (time.monotonic() - managed.last_viewer_at) < 5.0
+            )
             res = managed.processor.process(
                 packet.frame,
                 captured_at=packet.captured_at,
                 now_mono=packet.captured_at.timestamp(),
-                render=True,
+                render=is_viewed,
                 paused=managed.paused,
             )
             managed.latencies_ms.append(res.latency_ms)
             managed.frame_times.append(time.monotonic())
             if res.events and self.store is not None:
-                self.store.record_events(res.events)
-            ok_raw, buf_raw = cv2.imencode(".jpg", packet.frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            if ok_raw:
-                managed.latest_raw_jpeg = buf_raw.tobytes()
-            if res.rendered_pane is not None:
-                ok_ann, buf_ann = cv2.imencode(".jpg", res.rendered_pane, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                if ok_ann:
-                    managed.latest_jpeg = buf_ann.tobytes()
+                self.store.enqueue_events(res.events)
+            if is_viewed:
+                ok_raw, buf_raw = cv2.imencode(".jpg", packet.frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if ok_raw:
+                    managed.latest_raw_jpeg = buf_raw.tobytes()
+                if res.rendered_pane is not None:
+                    ok_ann, buf_ann = cv2.imencode(".jpg", res.rendered_pane, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                    if ok_ann:
+                        managed.latest_jpeg = buf_ann.tobytes()
+                    # Downscaled thumbnail for multiplexed /ws/grid
+                    pane = res.rendered_pane
+                    ph, pw = pane.shape[:2]
+                    if pw > 480:
+                        thumb = cv2.resize(pane, (480, max(1, int(ph * (480.0 / pw)))), interpolation=cv2.INTER_AREA)
+                    else:
+                        thumb = pane
+                    ok_grid, buf_grid = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 68])
+                    if ok_grid:
+                        managed.latest_grid_jpeg = buf_grid.tobytes()
 
     def get_snapshot_jpeg(self, camera_id: int, raw: bool = True) -> bytes | None:
-        with self._lock:
-            managed = self._cameras.get(camera_id)
-            if managed is None:
-                return None
-            return managed.latest_raw_jpeg if raw else (managed.latest_jpeg or managed.latest_raw_jpeg)
+        managed = self._cameras.get(camera_id)
+        if managed is None:
+            return None
+        managed.last_viewer_at = time.monotonic()
+        return managed.latest_raw_jpeg if raw else (managed.latest_jpeg or managed.latest_raw_jpeg)
+
+    def get_grid_thumbnail_jpeg(self, camera_id: int) -> bytes | None:
+        managed = self._cameras.get(camera_id)
+        if managed is None:
+            return None
+        managed.last_viewer_at = time.monotonic()
+        return managed.latest_grid_jpeg or managed.latest_jpeg or managed.latest_raw_jpeg
 
     def list_cameras(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -477,8 +536,17 @@ class StreamManager:
             "total_in": total_in,
             "total_out": total_out,
             "total_occupancy": total_occ,
+            "deduplicated_active_visitors": self.global_registry.get_deduplicated_active_count(),
             "floors": list(floors.values()),
         }
+
+    def get_topology(self) -> dict[str, Any]:
+        return self.global_registry.get_topology().model_dump(mode="json")
+
+    def update_topology(self, topology: TopologyConfig) -> dict[str, Any]:
+        self.global_registry.update_topology(topology)
+        self.save_config()
+        return self.get_topology()
 
     def test_stream(self, rtsp_url: str) -> dict[str, Any]:
         """Probe a stream URL and return resolution + base64 JPEG snapshot."""

@@ -15,8 +15,9 @@ async function fetchState() {
   document.getElementById("kpi-in").textContent = occData.total_in;
   document.getElementById("kpi-out").textContent = occData.total_out;
   document.getElementById("kpi-online").textContent = `${occData.online_cameras} / ${occData.total_cameras}`;
+  const dedupEl = document.getElementById("topo-dedup");
+  if (dedupEl) dedupEl.textContent = occData.deduplicated_active_visitors ?? 0;
 
-  const tbody = document.getElementById("camera-tbody");
   if (liveCamId !== null) {
     const lc = cameras.find(x => x.camera_id === liveCamId);
     if (lc) {
@@ -24,7 +25,31 @@ async function fetchState() {
       document.getElementById("live-pause-btn").textContent = lc.paused ? "Play" : "Pause";
     }
   }
-  tbody.innerHTML = cameras.map(c => {
+  populateFloorFilters();
+  renderCameraTable();
+}
+
+function populateFloorFilters() {
+  const floors = [...new Set(cameras.map(c => c.floor_id))].sort((a, b) => a - b);
+  for (const id of ["live-floor-filter", "grid-floor-filter"]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const prev = el.value;
+    el.innerHTML = `<option value="">All Floors</option>` + floors.map(f => `<option value="${f}">Floor ${f}</option>`).join("");
+    if (prev && floors.map(String).includes(prev)) el.value = prev;
+  }
+}
+
+function renderCameraTable() {
+  const q = (document.getElementById("live-search")?.value || "").trim().toLowerCase();
+  const floorVal = document.getElementById("live-floor-filter")?.value || "";
+  const filtered = cameras.filter(c => {
+    if (floorVal && String(c.floor_id) !== floorVal) return false;
+    if (q && !c.camera_name.toLowerCase().includes(q) && !String(c.camera_id).includes(q)) return false;
+    return true;
+  });
+  const tbody = document.getElementById("camera-tbody");
+  tbody.innerHTML = filtered.map(c => {
     const badgeCls = c.status === "ONLINE" ? "b-online" : (c.status === "DISABLED" ? "b-disabled" : "b-offline");
     return `<tr>
       <td>${c.camera_id}</td>
@@ -381,45 +406,147 @@ function switchTab(tab) {
   activeTab = tab;
   document.getElementById("tab-live").style.display = tab === "live" ? "block" : "none";
   document.getElementById("tab-grid").style.display = tab === "grid" ? "block" : "none";
+  document.getElementById("tab-topology").style.display = tab === "topology" ? "block" : "none";
   document.getElementById("tab-history").style.display = tab === "history" ? "block" : "none";
   document.getElementById("tab-compute").style.display = tab === "compute" ? "block" : "none";
   document.getElementById("tab-btn-live").className = tab === "live" ? "tab-link primary" : "tab-link";
   document.getElementById("tab-btn-grid").className = tab === "grid" ? "tab-link primary" : "tab-link";
+  document.getElementById("tab-btn-topology").className = tab === "topology" ? "tab-link primary" : "tab-link";
   document.getElementById("tab-btn-history").className = tab === "history" ? "tab-link primary" : "tab-link";
   document.getElementById("tab-btn-compute").className = tab === "compute" ? "tab-link primary" : "tab-link";
   if (tab === "grid") {
     renderLiveGrid(true);
   } else {
-    // Release MJPEG connections when leaving the multi-cam grid
+    stopGridPolling();
     document.getElementById("live-grid-container").innerHTML = "";
+    lastGridCamIds = "";
   }
+  if (tab === "topology") fetchTopology();
   if (tab === "history") fetchHistory();
   if (tab === "compute") { fetchCompute(); recalcCompute(); }
 }
 
 let lastGridCamIds = "";
+let gridPage = 1;
+let gridTimers = {};
+let gridWs = null;
+let gridBlobUrls = {};
+
+function stopGridPolling() {
+  for (const cid of Object.keys(gridTimers)) {
+    clearTimeout(gridTimers[cid]);
+  }
+  gridTimers = {};
+  if (gridWs) {
+    try { gridWs.close(); } catch (_) {}
+    gridWs = null;
+  }
+  for (const url of Object.values(gridBlobUrls)) {
+    URL.revokeObjectURL(url);
+  }
+  gridBlobUrls = {};
+}
+
+function ensureGridWebSocket(camIds) {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  if (gridWs && gridWs.readyState === WebSocket.OPEN) {
+    gridWs.send(JSON.stringify({ subscribe: camIds, fps: 4 }));
+    return;
+  }
+  if (gridWs && gridWs.readyState === WebSocket.CONNECTING) return;
+
+  gridWs = new WebSocket(`${proto}//${location.host}/ws/grid`);
+  gridWs.binaryType = "arraybuffer";
+  gridWs.onopen = () => {
+    if (activeTab === "grid") {
+      gridWs.send(JSON.stringify({ subscribe: camIds, fps: 4 }));
+    }
+  };
+  gridWs.onmessage = (ev) => {
+    if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 4) return;
+    const view = new DataView(ev.data);
+    const camId = view.getUint32(0, false);
+    const imgEl = document.getElementById(`grid-img-${camId}`);
+    if (!imgEl) return;
+    const blob = new Blob([ev.data.slice(4)], { type: "image/jpeg" });
+    const nextUrl = URL.createObjectURL(blob);
+    if (gridBlobUrls[camId]) URL.revokeObjectURL(gridBlobUrls[camId]);
+    gridBlobUrls[camId] = nextUrl;
+    imgEl.src = nextUrl;
+  };
+  gridWs.onerror = () => {
+    // Fallback to snapshot polling if WS fails
+    for (const cid of camIds) pollGridTile(cid);
+  };
+}
+
+function changeGridPage(delta) {
+  gridPage = Math.max(1, gridPage + delta);
+  renderLiveGrid(true);
+}
+
+function pollGridTile(camId) {
+  if (activeTab !== "grid") return;
+  const imgEl = document.getElementById(`grid-img-${camId}`);
+  if (!imgEl) return;
+  const cam = cameras.find(x => x.camera_id === camId);
+  if (!cam || cam.status !== "ONLINE") {
+    gridTimers[camId] = setTimeout(() => pollGridTile(camId), 1000);
+    return;
+  }
+  const loader = new Image();
+  loader.onload = () => {
+    if (activeTab === "grid" && document.getElementById(`grid-img-${camId}`)) {
+      imgEl.src = loader.src;
+      gridTimers[camId] = setTimeout(() => pollGridTile(camId), 200);
+    }
+  };
+  loader.onerror = () => {
+    if (activeTab === "grid" && document.getElementById(`grid-img-${camId}`)) {
+      gridTimers[camId] = setTimeout(() => pollGridTile(camId), 800);
+    }
+  };
+  loader.src = `/api/cameras/${camId}/snapshot?raw=false&t=${Date.now()}`;
+}
 
 function renderLiveGrid(forceRebuild = false) {
   const container = document.getElementById("live-grid-container");
   const cols = Number(document.getElementById("grid-cols").value) || 2;
+  const pageSize = Number(document.getElementById("grid-page-size").value) || 6;
+  const onlineOnly = document.getElementById("grid-online-only").checked;
+  const q = (document.getElementById("grid-search")?.value || "").trim().toLowerCase();
+  const floorVal = document.getElementById("grid-floor-filter")?.value || "";
   container.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
 
-  const activeCams = cameras.filter(c => c.is_active);
-  const idsKey = activeCams.map(c => c.camera_id).join(",");
+  let activeCams = cameras.filter(c => c.is_active);
+  if (onlineOnly) activeCams = activeCams.filter(c => c.status === "ONLINE");
+  if (floorVal) activeCams = activeCams.filter(c => String(c.floor_id) === floorVal);
+  if (q) activeCams = activeCams.filter(c => c.camera_name.toLowerCase().includes(q) || String(c.camera_id).includes(q));
+
+  const totalPages = Math.max(1, Math.ceil(activeCams.length / pageSize));
+  if (gridPage > totalPages) gridPage = totalPages;
+  const pageEl = document.getElementById("grid-page-info");
+  if (pageEl) pageEl.textContent = `Page ${gridPage} / ${totalPages} (${activeCams.length} cams)`;
+
+  const start = (gridPage - 1) * pageSize;
+  const visibleCams = activeCams.slice(start, start + pageSize);
+  const visibleIds = visibleCams.map(c => c.camera_id);
+  const idsKey = visibleIds.join(",");
 
   if (forceRebuild || idsKey !== lastGridCamIds) {
+    stopGridPolling();
     lastGridCamIds = idsKey;
-    if (!activeCams.length) {
-      container.innerHTML = `<div class="card" style="color:var(--muted)">No active cameras. Add or enable cameras first.</div>`;
+    if (!visibleCams.length) {
+      container.innerHTML = `<div class="card" style="color:var(--muted)">No matching active cameras.</div>`;
       return;
     }
-    container.innerHTML = activeCams.map(c => `
+    container.innerHTML = visibleCams.map(c => `
       <div class="card" style="padding:12px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
           <div><strong>${c.camera_name}</strong> <span style="color:var(--muted); font-size:12px;">(#${c.camera_id} · Floor ${c.floor_id})</span></div>
           <span id="grid-status-${c.camera_id}" class="badge ${c.status === "ONLINE" ? "b-online" : "b-offline"}">${c.status}</span>
         </div>
-        <img src="/api/cameras/${c.camera_id}/stream?t=${Date.now()}" style="width:100%; border-radius:6px; background:#000; min-height:200px; object-fit:contain;" />
+        <img id="grid-img-${c.camera_id}" style="width:100%; border-radius:6px; background:#000; min-height:200px; object-fit:contain;" />
         <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; font-size:12px;">
           <div id="grid-counts-${c.camera_id}">
             IN: <span class="c-green">${c.entries}</span> | OUT: <span class="c-red">${c.exits}</span> | Occ: <span class="c-amber">${c.occupancy}</span> | ${c.avg_latency_ms || 0}ms
@@ -432,11 +559,14 @@ function renderLiveGrid(forceRebuild = false) {
         </div>
       </div>
     `).join("");
+    ensureGridWebSocket(visibleIds);
     return;
   }
 
-  // Update stats badges without reloading the <img> MJPEG streams
-  for (const c of activeCams) {
+  ensureGridWebSocket(visibleIds);
+
+  // Update stats badges without reloading images
+  for (const c of visibleCams) {
     const stEl = document.getElementById(`grid-status-${c.camera_id}`);
     const cntEl = document.getElementById(`grid-counts-${c.camera_id}`);
     const pEl = document.getElementById(`grid-pause-${c.camera_id}`);
@@ -538,12 +668,13 @@ async function fetchHistory() {
     ? ev.events.map(e => {
         const cls = (e.EventType === "ENTRY" || e.EventType === "TRANSFER_IN") ? "b-online" : "b-offline";
         const localTime = new Date(e.EventTimestamp).toLocaleString();
+        const trackDisplay = e.GlobalTrackId ? `G:${e.GlobalTrackId} (L:${e.TrackingId})` : `${e.TrackingId}`;
         return `<tr>
           <td>${localTime}</td>
           <td>Cam ${e.CameraId}</td>
           <td>Floor ${e.FloorId}</td>
           <td>Zone ${e.ZoneId}</td>
-          <td>${e.TrackingId}</td>
+          <td>${trackDisplay}</td>
           <td><span class="badge ${cls}">${e.EventType}</span></td>
           <td><code>${e.EventId.slice(0, 8)}...</code></td>
         </tr>`;
@@ -551,8 +682,196 @@ async function fetchHistory() {
     : `<tr><td colspan="7" style="color:var(--muted)">No counting events recorded yet.</td></tr>`;
 }
 
+let topologyState = { links: [], homographies: [] };
+let homoPoints = [];
+let homoSnapImg = null;
+
+async function fetchTopology() {
+  const res = await fetch("/api/topology");
+  topologyState = await res.json();
+  renderTopologyUI();
+}
+
+function renderTopologyUI() {
+  const opts = cameras.map(c => `<option value="${c.camera_id}">Cam ${c.camera_id} — ${c.camera_name}</option>`).join("");
+  for (const id of ["topo-src", "topo-dst", "homo-cam"]) {
+    const el = document.getElementById(id);
+    const prev = el.value;
+    el.innerHTML = opts;
+    if (prev && cameras.some(c => String(c.camera_id) === prev)) el.value = prev;
+  }
+  document.getElementById("topo-link-count").textContent = (topologyState.links || []).length;
+  document.getElementById("topo-homo-count").textContent = (topologyState.homographies || []).length;
+
+  const lBody = document.getElementById("topo-links-tbody");
+  lBody.innerHTML = (topologyState.links || []).length
+    ? topologyState.links.map((l, idx) => `<tr>
+        <td>Cam ${l.source_camera_id} ${l.bidirectional ? "↔" : "→"} Cam ${l.target_camera_id}</td>
+        <td><span class="badge b-online">${l.link_type}</span></td>
+        <td>${l.min_travel_sec}–${l.max_travel_sec}s</td>
+        <td><button class="danger" onclick="deleteTopologyLink(${idx})">Remove</button></td>
+      </tr>`).join("")
+    : `<tr><td colspan="4" style="color:var(--muted)">No camera links configured yet.</td></tr>`;
+
+  const hBody = document.getElementById("homo-tbody");
+  hBody.innerHTML = (topologyState.homographies || []).length
+    ? topologyState.homographies.map((h, idx) => `<tr>
+        <td>Cam ${h.camera_id}</td>
+        <td>${h.zone_group}</td>
+        <td><button class="danger" onclick="deleteHomography(${idx})">Remove</button></td>
+      </tr>`).join("")
+    : `<tr><td colspan="3" style="color:var(--muted)">No floor homographies calibrated yet.</td></tr>`;
+
+  loadHomoSnapshot();
+}
+
+async function saveTopologyState() {
+  const res = await fetch("/api/topology", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(topologyState),
+  });
+  topologyState = await res.json();
+  renderTopologyUI();
+}
+
+async function addTopologyLink() {
+  const src = Number(document.getElementById("topo-src").value);
+  const dst = Number(document.getElementById("topo-dst").value);
+  if (!src || !dst || src === dst) return alert("Select two different cameras.");
+  topologyState.links = topologyState.links || [];
+  topologyState.links.push({
+    source_camera_id: src,
+    target_camera_id: dst,
+    link_type: document.getElementById("topo-type").value,
+    min_travel_sec: Number(document.getElementById("topo-min-t").value) || 0,
+    max_travel_sec: Number(document.getElementById("topo-max-t").value) || 25,
+    bidirectional: document.getElementById("topo-bidir").checked,
+  });
+  await saveTopologyState();
+}
+
+async function deleteTopologyLink(idx) {
+  topologyState.links.splice(idx, 1);
+  await saveTopologyState();
+}
+
+async function linkAllSameFloorOverlapping() {
+  if (cameras.length < 2) return alert("Need at least 2 cameras.");
+  topologyState.links = topologyState.links || [];
+  const exists = (a, b) => topologyState.links.some(
+    l => (l.source_camera_id === a && l.target_camera_id === b) || (l.bidirectional && l.source_camera_id === b && l.target_camera_id === a)
+  );
+  let added = 0;
+  for (let i = 0; i < cameras.length; i++) {
+    for (let j = i + 1; j < cameras.length; j++) {
+      if (cameras[i].floor_id !== cameras[j].floor_id) continue;
+      const a = cameras[i].camera_id;
+      const b = cameras[j].camera_id;
+      if (!exists(a, b)) {
+        topologyState.links.push({
+          source_camera_id: a,
+          target_camera_id: b,
+          link_type: "OVERLAPPING",
+          min_travel_sec: 0.0,
+          max_travel_sec: 2.0,
+          bidirectional: true,
+        });
+        added++;
+      }
+    }
+  }
+  if (added > 0) {
+    await saveTopologyState();
+  }
+}
+
+function loadHomoSnapshot() {
+  const camId = document.getElementById("homo-cam").value;
+  if (!camId) return;
+  const img = new Image();
+  img.onload = () => { homoSnapImg = img; drawHomoCanvas(); };
+  img.src = `/api/cameras/${camId}/snapshot?raw=true&t=${Date.now()}`;
+}
+
+function drawHomoCanvas() {
+  const canvas = document.getElementById("homo-canvas");
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (homoSnapImg) {
+    ctx.drawImage(homoSnapImg, 0, 0, canvas.width, canvas.height);
+  } else {
+    ctx.fillStyle = "#111";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  const pts = homoPoints.map(([nx, ny]) => [nx * canvas.width, ny * canvas.height]);
+  if (pts.length > 1) {
+    ctx.strokeStyle = "#32d583";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    if (pts.length === 4) ctx.closePath();
+    ctx.stroke();
+  }
+  pts.forEach(([x, y], i) => {
+    ctx.fillStyle = "#3b82f6";
+    ctx.beginPath();
+    ctx.arc(x, y, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 12px sans-serif";
+    ctx.fillText(`P${i + 1}`, x + 8, y - 6);
+  });
+  document.getElementById("homo-hint").textContent =
+    homoPoints.length < 4
+      ? `Click 4 floor reference corners on the snapshot (${homoPoints.length}/4 selected).`
+      : "4 points selected! Verify Floor X,Y coords and click Save Floor Calibration.";
+}
+
+document.getElementById("homo-canvas").addEventListener("click", (ev) => {
+  if (homoPoints.length >= 4) return;
+  const canvas = ev.target;
+  const rect = canvas.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+  const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+  homoPoints.push([Number(nx.toFixed(4)), Number(ny.toFixed(4))]);
+  drawHomoCanvas();
+});
+
+function resetHomoPoints() {
+  homoPoints = [];
+  drawHomoCanvas();
+}
+
+async function saveCameraHomography() {
+  const camId = Number(document.getElementById("homo-cam").value);
+  if (!camId || homoPoints.length !== 4) return alert("Click 4 floor points on the camera snapshot first.");
+  const floorPts = [0, 1, 2, 3].map(i => {
+    const parts = (document.getElementById(`hf-${i}`).value || "0,0").split(",").map(Number);
+    return [parts[0] || 0, parts[1] || 0];
+  });
+  const zoneGroup = document.getElementById("homo-group").value.trim() || "default";
+  topologyState.homographies = (topologyState.homographies || []).filter(h => h.camera_id !== camId);
+  topologyState.homographies.push({
+    camera_id: camId,
+    zone_group: zoneGroup,
+    image_points: homoPoints,
+    floor_points: floorPts,
+  });
+  homoPoints = [];
+  await saveTopologyState();
+}
+
+async function deleteHomography(idx) {
+  topologyState.homographies.splice(idx, 1);
+  await saveTopologyState();
+}
+
 if (window.location.hash === "#grid") {
   switchTab("grid");
+} else if (window.location.hash === "#topology") {
+  switchTab("topology");
 } else if (window.location.hash === "#history") {
   switchTab("history");
 } else if (window.location.hash === "#compute") {

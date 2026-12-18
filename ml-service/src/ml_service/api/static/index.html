@@ -52,6 +52,7 @@
       <h1>Mall Occupancy Portal</h1>
       <a id="tab-btn-live" class="tab-link primary" href="#live" onclick="switchTab('live')">Live Cameras &amp; Gates</a>
       <a id="tab-btn-grid" class="tab-link" href="#grid" onclick="switchTab('grid')">Multi-Cam Live Grid</a>
+      <a id="tab-btn-topology" class="tab-link" href="#topology" onclick="switchTab('topology')">Topology &amp; ReID</a>
       <a id="tab-btn-history" class="tab-link" href="#history" onclick="switchTab('history')">Events &amp; History (SQL)</a>
       <a id="tab-btn-compute" class="tab-link" href="#compute" onclick="switchTab('compute')">Compute &amp; Calculator</a>
     </div>
@@ -70,6 +71,13 @@
       <div class="card"><div class="kpi-label">Online Cameras</div><div id="kpi-online" class="kpi-val">0 / 0</div></div>
     </div>
 
+    <div style="display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
+      <input id="live-search" placeholder="Search camera name or ID..." style="max-width:260px;" oninput="renderCameraTable()" />
+      <select id="live-floor-filter" style="max-width:160px;" onchange="renderCameraTable()">
+        <option value="">All Floors</option>
+      </select>
+    </div>
+
     <table>
       <thead>
         <tr>
@@ -81,15 +89,32 @@
     </div>
 
     <div id="tab-grid" style="display:none;">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
         <h3 style="margin:0;">Multi-Camera Live Wall</h3>
-        <div style="display:flex; gap:8px; align-items:center;">
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <input id="grid-search" placeholder="Search cam..." style="width:150px;" oninput="gridPage=1; renderLiveGrid(true)" />
+          <select id="grid-floor-filter" style="width:120px;" onchange="gridPage=1; renderLiveGrid(true)">
+            <option value="">All Floors</option>
+          </select>
+          <label style="margin:0; display:flex; align-items:center; gap:5px;">
+            <input id="grid-online-only" type="checkbox" style="width:auto;" onchange="gridPage=1; renderLiveGrid(true)" /> Online Only
+          </label>
+          <label style="margin:0;">Per Page:</label>
+          <select id="grid-page-size" style="width:80px;" onchange="gridPage=1; renderLiveGrid(true)">
+            <option value="4">4</option>
+            <option value="6" selected>6</option>
+            <option value="9">9</option>
+            <option value="12">12</option>
+          </select>
           <label style="margin:0;">Columns:</label>
           <select id="grid-cols" style="width:90px;" onchange="renderLiveGrid(true)">
             <option value="2" selected>2 Cols</option>
             <option value="3">3 Cols</option>
             <option value="1">1 Col</option>
           </select>
+          <button onclick="changeGridPage(-1)">Prev</button>
+          <span id="grid-page-info" style="font-size:12px; color:var(--muted);">Page 1 / 1</span>
+          <button onclick="changeGridPage(1)">Next</button>
         </div>
       </div>
       <div id="live-grid-container" style="display:grid; grid-template-columns:repeat(2, 1fr); gap:14px;"></div>
@@ -111,7 +136,14 @@
       </table>
 
       <h3 style="margin:12px 0 8px;">Recent CountingEvent Rows (SQL)</h3>
-      <table>
+      <div style="display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
+      <input id="live-search" placeholder="Search camera name or ID..." style="max-width:260px;" oninput="renderCameraTable()" />
+      <select id="live-floor-filter" style="max-width:160px;" onchange="renderCameraTable()">
+        <option value="">All Floors</option>
+      </select>
+    </div>
+
+    <table>
         <thead><tr><th>Timestamp</th><th>Camera</th><th>Floor</th><th>Zone</th><th>Track ID</th><th>Event Type</th><th>Event ID</th></tr></thead>
         <tbody id="events-tbody"></tbody>
       </table>
@@ -147,6 +179,84 @@
           <div><label>Substream Mbps/Cam</label><input id="calc-mbps" type="number" value="2.5" step="0.5" min="0.5" oninput="recalcCompute()" /></div>
         </div>
         <div id="calc-output" class="grid-2" style="grid-template-columns: repeat(5, 1fr); gap:10px;"></div>
+      </div>
+    </div>
+
+    <div id="tab-topology" style="display:none;">
+      <div class="kpis" style="grid-template-columns: repeat(3, 1fr);">
+        <div class="card"><div class="kpi-label">Deduplicated Active Visitors</div><div id="topo-dedup" class="kpi-val c-green">0</div></div>
+        <div class="card"><div class="kpi-label">Camera Links</div><div id="topo-link-count" class="kpi-val">0</div></div>
+        <div class="card"><div class="kpi-label">Floor-Calibrated Cameras</div><div id="topo-homo-count" class="kpi-val">0</div></div>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:20px;">
+        <div class="card">
+          <h3 style="margin:0 0 12px;">Camera Links (Overlapping &amp; Handoff)</h3>
+          <div class="grid-2" style="margin-bottom:10px;">
+            <div><label>Source Camera</label><select id="topo-src"></select></div>
+            <div><label>Target Camera</label><select id="topo-dst"></select></div>
+            <div>
+              <label>Link Type</label>
+              <select id="topo-type">
+                <option value="OVERLAPPING">OVERLAPPING (Same Lobby/Zone)</option>
+                <option value="HANDOFF">HANDOFF (Corridor/Escalator Δt)</option>
+              </select>
+            </div>
+            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px;">
+              <div><label>Min Δt (s)</label><input id="topo-min-t" type="number" value="1" min="0" step="0.5" /></div>
+              <div><label>Max Δt (s)</label><input id="topo-max-t" type="number" value="25" min="0" step="0.5" /></div>
+            </div>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+            <label style="margin:0; display:flex; align-items:center; gap:6px;"><input id="topo-bidir" type="checkbox" checked style="width:auto;" /> Bidirectional</label>
+            <div style="display:flex; gap:8px;">
+              <button onclick="linkAllSameFloorOverlapping()">Link All Same-Floor (Overlapping)</button>
+              <button class="primary" onclick="addTopologyLink()">+ Add Link &amp; Apply</button>
+            </div>
+          </div>
+          <div style="display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
+      <input id="live-search" placeholder="Search camera name or ID..." style="max-width:260px;" oninput="renderCameraTable()" />
+      <select id="live-floor-filter" style="max-width:160px;" onchange="renderCameraTable()">
+        <option value="">All Floors</option>
+      </select>
+    </div>
+
+    <table>
+            <thead><tr><th>Link</th><th>Type</th><th>Window</th><th>Action</th></tr></thead>
+            <tbody id="topo-links-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 12px;">4-Point Floor Homography Calibrator</h3>
+          <div class="grid-2" style="margin-bottom:10px;">
+            <div><label>Camera</label><select id="homo-cam" onchange="loadHomoSnapshot()"></select></div>
+            <div><label>Floor Zone Group</label><input id="homo-group" value="lobby" /></div>
+          </div>
+          <canvas id="homo-canvas" width="560" height="320" style="margin-bottom:8px;"></canvas>
+          <div id="homo-hint" class="status-msg" style="margin-bottom:10px;">Click 4 floor reference corners on the snapshot (0/4 selected).</div>
+          <div class="grid-2" style="grid-template-columns: repeat(4, 1fr); gap:6px; margin-bottom:10px;">
+            <div><label>P1 Floor X,Y</label><input id="hf-0" value="0,0" /></div>
+            <div><label>P2 Floor X,Y</label><input id="hf-1" value="10,0" /></div>
+            <div><label>P3 Floor X,Y</label><input id="hf-2" value="10,10" /></div>
+            <div><label>P4 Floor X,Y</label><input id="hf-3" value="0,10" /></div>
+          </div>
+          <div style="display:flex; gap:8px; margin-bottom:12px;">
+            <button onclick="resetHomoPoints()">Reset 4 Points</button>
+            <button class="primary" style="flex:1;" onclick="saveCameraHomography()">Save Floor Calibration</button>
+          </div>
+          <div style="display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
+      <input id="live-search" placeholder="Search camera name or ID..." style="max-width:260px;" oninput="renderCameraTable()" />
+      <select id="live-floor-filter" style="max-width:160px;" onchange="renderCameraTable()">
+        <option value="">All Floors</option>
+      </select>
+    </div>
+
+    <table>
+            <thead><tr><th>Camera</th><th>Zone Group</th><th>Action</th></tr></thead>
+            <tbody id="homo-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </main>

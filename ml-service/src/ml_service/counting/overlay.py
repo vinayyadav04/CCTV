@@ -91,16 +91,21 @@ def draw_camera_pane(
     # 2. Tracked people bounding boxes, trails, and anchor dots
     # Color code (BGR): IN -> Green, OUT -> Red, Uncounted -> White
     for p in people:
+        id_label = (
+            f"G:{p.global_track_id} (L:{p.tracking_id})"
+            if p.global_track_id is not None
+            else f"ID:{p.tracking_id}"
+        )
         status = (track_statuses or {}).get(p.tracking_id)
         if status in ("ENTRY", "TRANSFER_IN"):
             box_col = (40, 230, 40)
-            tag = f"ID:{p.tracking_id} [IN]"
+            tag = f"{id_label} [IN]"
         elif status in ("EXIT", "TRANSFER_OUT"):
             box_col = (50, 60, 245)
-            tag = f"ID:{p.tracking_id} [OUT]"
+            tag = f"{id_label} [OUT]"
         else:
-            box_col = (255, 255, 255)
-            tag = f"ID:{p.tracking_id}"
+            box_col = (180, 60, 0)  # Dark blue (BGR) for uncounted boxes
+            tag = id_label
 
         x1, y1, x2, y2 = map(int, p.bbox)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), box_col, 2)
@@ -113,13 +118,16 @@ def draw_camera_pane(
             for i in range(1, len(pts)):
                 cv2.line(canvas, pts[i - 1], pts[i], (0, 150, 255), 2)
 
+        label_y = max(20, y1 - 6)
+        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        cv2.rectangle(canvas, (x1, max(0, label_y - th - 4)), (x1 + tw + 6, label_y + 4), (160, 50, 0), -1)
         cv2.putText(
             canvas,
             tag,
-            (x1, max(20, y1 - 6)),
+            (x1 + 3, label_y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            box_col,
+            0.55,
+            (255, 255, 255),
             2,
             cv2.LINE_AA,
         )
