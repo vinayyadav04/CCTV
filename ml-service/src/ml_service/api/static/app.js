@@ -162,6 +162,8 @@ function openCameraModal(camId = null) {
     document.getElementById("f-name").value = "";
     document.getElementById("f-floor").value = 1;
     document.getElementById("f-url").value = "";
+    document.getElementById("f-user").value = "";
+    document.getElementById("f-pass").value = "";
     document.getElementById("f-fps").value = 10;
     document.getElementById("f-model").value = "yolo26n.pt";
     document.getElementById("f-anchor").value = "torso";
@@ -173,6 +175,8 @@ function openCameraModal(camId = null) {
     document.getElementById("f-name").value = c.camera_name;
     document.getElementById("f-floor").value = c.floor_id;
     document.getElementById("f-url").value = c.rtsp_url_masked;
+    document.getElementById("f-user").value = "";
+    document.getElementById("f-pass").value = "";
     document.getElementById("f-fps").value = c.inference_fps;
     document.getElementById("f-model").value = c.model_name;
     document.getElementById("f-anchor").value = c.anchor;
@@ -199,6 +203,8 @@ async function uploadVideoFile(input) {
 
 async function testStream() {
   const url = document.getElementById("f-url").value.trim();
+  const rtsp_username = document.getElementById("f-user").value.trim();
+  const rtsp_password = document.getElementById("f-pass").value;
   const statusEl = document.getElementById("test-status");
   const imgEl = document.getElementById("test-preview");
   statusEl.textContent = "Testing connection...";
@@ -206,7 +212,7 @@ async function testStream() {
   const res = await fetch("/api/cameras/test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ rtsp_url: url }),
+    body: JSON.stringify({ rtsp_url: url, rtsp_username, rtsp_password }),
   });
   const data = await res.json();
   if (data.ok) {
@@ -225,6 +231,8 @@ async function saveCamera() {
     camera_name: document.getElementById("f-name").value.trim() || "New Camera",
     floor_id: Number(document.getElementById("f-floor").value) || 1,
     rtsp_url: document.getElementById("f-url").value.trim(),
+    rtsp_username: document.getElementById("f-user").value.trim(),
+    rtsp_password: document.getElementById("f-pass").value,
     inference_fps: Number(document.getElementById("f-fps").value) || 10,
     model_name: document.getElementById("f-model").value,
     anchor: document.getElementById("f-anchor").value,
@@ -243,6 +251,58 @@ async function saveCamera() {
     return;
   }
   closeModal("cam-modal");
+  await fetchState();
+}
+
+function openBulkModal() {
+  document.getElementById("nvr-status").textContent = "";
+  document.getElementById("csv-status").textContent = "";
+  openModal("bulk-modal");
+}
+
+async function submitBulkNvr() {
+  const st = document.getElementById("nvr-status");
+  st.textContent = "Generating channels...";
+  const payload = {
+    brand: document.getElementById("nvr-brand").value,
+    nvr_ip: document.getElementById("nvr-ip").value.trim(),
+    port: Number(document.getElementById("nvr-port").value) || 554,
+    floor_id: Number(document.getElementById("nvr-floor").value) || 1,
+    username: document.getElementById("nvr-user").value.trim(),
+    password: document.getElementById("nvr-pass").value,
+    start_channel: Number(document.getElementById("nvr-start").value) || 1,
+    end_channel: Number(document.getElementById("nvr-end").value) || 16,
+    name_prefix: document.getElementById("nvr-prefix").value.trim() || "NVR Cam",
+    inference_fps: Number(document.getElementById("nvr-fps").value) || 5,
+  };
+  const res = await fetch("/api/cameras/bulk-nvr", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    st.textContent = data.detail || "Failed to generate channels.";
+    return;
+  }
+  st.textContent = `Added ${data.added_count} cameras!`;
+  await fetchState();
+}
+
+async function uploadBulkCsv() {
+  const inp = document.getElementById("csv-file");
+  const st = document.getElementById("csv-status");
+  if (!inp.files || !inp.files.length) return alert("Select a CSV file first.");
+  st.textContent = "Importing CSV...";
+  const form = new FormData();
+  form.append("file", inp.files[0]);
+  const res = await fetch("/api/cameras/import-csv", { method: "POST", body: form });
+  const data = await res.json();
+  if (!res.ok) {
+    st.textContent = data.detail || "CSV import failed.";
+    return;
+  }
+  st.textContent = `Imported ${data.added_count} cameras!`;
   await fetchState();
 }
 

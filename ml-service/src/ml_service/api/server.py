@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+import csv
+import io
 from pathlib import Path
 import threading
 from typing import Literal
@@ -15,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
+from ml_service.config.credentials import NvrBrand, build_nvr_rtsp_url, build_rtsp_url
 from ml_service.config.models import CameraConfig, CountingZoneConfig, TopologyConfig
 from ml_service.pipeline.manager import StreamManager
 
@@ -27,6 +30,8 @@ class CameraUpsertRequest(BaseModel):
     floor_id: int = 1
     camera_name: str
     rtsp_url: str = ""
+    rtsp_username: str = ""
+    rtsp_password: str = ""
     camera_location: str = ""
     camera_role: Literal["ENTRANCE", "INTER_FLOOR", "CORRIDOR"] = "ENTRANCE"
     is_active: bool = True
@@ -41,6 +46,23 @@ class CameraUpsertRequest(BaseModel):
 
 class StreamTestRequest(BaseModel):
     rtsp_url: str
+    rtsp_username: str = ""
+    rtsp_password: str = ""
+
+
+class BulkNvrRequest(BaseModel):
+    nvr_ip: str
+    brand: NvrBrand = "hikvision"
+    username: str = "admin"
+    password: str = ""
+    port: int = Field(default=554, ge=1, le=65535)
+    start_channel: int = Field(default=1, ge=1, le=256)
+    end_channel: int = Field(default=16, ge=1, le=256)
+    floor_id: int = 1
+    name_prefix: str = "NVR Cam"
+    inference_fps: float = Field(default=5.0, gt=0.0)
+    model_name: str = "yolo26n.pt"
+    substream: bool = True
 
 
 class ZonesUpdateRequest(BaseModel):
@@ -164,12 +186,13 @@ def create_app(manager: StreamManager) -> FastAPI:
             raise HTTPException(status_code=400, detail="rtsp_url is required")
         existing = manager.list_cameras()
         cid = req.camera_id or (max((c["camera_id"] for c in existing), default=100) + 1)
+        final_url = build_rtsp_url(req.rtsp_url, req.rtsp_username, req.rtsp_password)
         cfg = CameraConfig(
             camera_id=cid,
             mall_id=req.mall_id,
             floor_id=req.floor_id,
             camera_name=req.camera_name,
-            rtsp_url=req.rtsp_url.strip(),
+            rtsp_url=final_url,
             camera_location=req.camera_location,
             camera_role=req.camera_role,
             is_active=req.is_active,
@@ -193,6 +216,8 @@ def create_app(manager: StreamManager) -> FastAPI:
         new_url = req.rtsp_url.strip()
         if not new_url or "***:***" in new_url:
             new_url = existing.rtsp_url
+        if req.rtsp_username.strip() or req.rtsp_password:
+            new_url = build_rtsp_url(new_url, req.rtsp_username, req.rtsp_password)
 
         cfg = CameraConfig(
             camera_id=camera_id,
@@ -238,9 +263,93 @@ def create_app(manager: StreamManager) -> FastAPI:
             raise HTTPException(status_code=404, detail="Camera not running")
         return {"camera_id": camera_id, "stepped": True}
 
+    @app.post("/api/cameras/bulk-nvr")
+    def bulk_add_nvr(req: BulkNvrRequest):
+        if not req.nvr_ip.strip():
+            raise HTTPException(status_code=400, detail="nvr_ip is required")
+        if req.end_channel < req.start_channel:
+            raise HTTPException(status_code=400, detail="end_channel must be >= start_channel")
+        existing = manager.list_cameras()
+        next_cid = max((c["camera_id"] for c in existing), default=100) + 1
+        added_ids: list[int] = []
+        for ch in range(req.start_channel, req.end_channel + 1):
+            url = build_nvr_rtsp_url(
+                brand=req.brand,
+                ip=req.nvr_ip,
+                channel=ch,
+                username=req.username,
+                password=req.password,
+                port=req.port,
+                substream=req.substream,
+            )
+            cfg = CameraConfig(
+                camera_id=next_cid,
+                mall_id=1,
+                floor_id=req.floor_id,
+                camera_name=f"{req.name_prefix} Ch {ch}",
+                rtsp_url=url,
+                inference_fps=req.inference_fps,
+                model_name=req.model_name,
+            )
+            manager.add_or_update_camera(cfg, persist=False)
+            added_ids.append(next_cid)
+            next_cid += 1
+        manager.save_config()
+        return {"added_count": len(added_ids), "camera_ids": added_ids}
+
+    @app.post("/api/cameras/import-csv")
+    async def import_cameras_csv(file: UploadFile = File(...)):
+        raw_bytes = await file.read()
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text))
+        existing = manager.list_cameras()
+        next_cid = max((c["camera_id"] for c in existing), default=100) + 1
+        added_ids: list[int] = []
+        for row in reader:
+            norm = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k is not None}
+            name = norm.get("camera_name") or norm.get("name") or f"Cam {next_cid}"
+            floor_id = int(norm.get("floor_id") or 1)
+            fps = float(norm.get("inference_fps") or norm.get("fps") or 5.0)
+            model_name = norm.get("model_name") or "yolo26n.pt"
+            user = norm.get("username") or norm.get("user") or ""
+            pwd = norm.get("password") or norm.get("pass") or ""
+            url = norm.get("rtsp_url") or norm.get("url") or ""
+            if not url and norm.get("ip"):
+                brand_val = (norm.get("brand") or "hikvision").lower()
+                ch_val = int(norm.get("channel") or 1)
+                port_val = int(norm.get("port") or 554)
+                url = build_nvr_rtsp_url(
+                    brand=brand_val,  # type: ignore[arg-type]
+                    ip=norm["ip"],
+                    channel=ch_val,
+                    username=user,
+                    password=pwd,
+                    port=port_val,
+                )
+            else:
+                url = build_rtsp_url(url, user, pwd)
+            if not url:
+                continue
+            cfg = CameraConfig(
+                camera_id=next_cid,
+                mall_id=1,
+                floor_id=floor_id,
+                camera_name=name,
+                rtsp_url=url,
+                inference_fps=fps,
+                model_name=model_name,
+            )
+            manager.add_or_update_camera(cfg, persist=False)
+            added_ids.append(next_cid)
+            next_cid += 1
+        if added_ids:
+            manager.save_config()
+        return {"added_count": len(added_ids), "camera_ids": added_ids}
+
     @app.post("/api/cameras/test")
     def test_stream(req: StreamTestRequest):
-        return manager.test_stream(req.rtsp_url.strip())
+        final_url = build_rtsp_url(req.rtsp_url, req.rtsp_username, req.rtsp_password)
+        return manager.test_stream(final_url)
 
     @app.post("/api/videos/upload")
     async def upload_video(file: UploadFile = File(...)):

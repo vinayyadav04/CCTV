@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 import psutil
 
+from ml_service.config.credentials import CredentialVault
 from ml_service.config.models import (
     CameraConfig,
     ConnectionStatus,
@@ -81,6 +82,7 @@ class StreamManager:
         snapshot_interval_sec: float = 30.0,
     ) -> None:
         self._config_path = config_path
+        self._vault = CredentialVault(config_path.parent / ".cred.key") if config_path is not None else None
         self._enable_detect = enable_detect
         self._capture_factory = capture_factory
         self._lock = threading.RLock()
@@ -102,6 +104,8 @@ class StreamManager:
             if "topology" in raw and isinstance(raw["topology"], dict):
                 self.global_registry.update_topology(TopologyConfig(**raw["topology"]))
             for item in raw.get("cameras", []):
+                if self._vault is not None and isinstance(item, dict) and "rtsp_url" in item:
+                    item["rtsp_url"] = self._vault.decrypt_rtsp_url(str(item["rtsp_url"]))
                 cfg = CameraConfig(**item)
                 self.add_or_update_camera(cfg, persist=False)
         if self.store is not None and (self._snapshot_thread is None or not self._snapshot_thread.is_alive()):
@@ -118,11 +122,14 @@ class StreamManager:
             return
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
+            cams_dump = []
+            for _, cfg in sorted(self._configs.items()):
+                d = cfg.model_dump(mode="json")
+                if self._vault is not None:
+                    d["rtsp_url"] = self._vault.encrypt_rtsp_url(d["rtsp_url"])
+                cams_dump.append(d)
             payload = {
-                "cameras": [
-                    cfg.model_dump(mode="json")
-                    for _, cfg in sorted(self._configs.items())
-                ],
+                "cameras": cams_dump,
                 "topology": self.global_registry.get_topology().model_dump(mode="json"),
             }
         with self._config_path.open("w", encoding="utf-8") as fh:

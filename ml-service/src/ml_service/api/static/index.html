@@ -58,6 +58,7 @@
     </div>
     <div style="display:flex; gap:10px; align-items:center;">
       <a class="tab-link" href="/cam-sender" target="_blank">Share Device Camera</a>
+      <button onclick="openBulkModal()">+ Bulk NVR / CSV</button>
       <button class="primary" onclick="openCameraModal()">+ Add Camera</button>
     </div>
   </header>
@@ -245,14 +246,7 @@
             <button onclick="resetHomoPoints()">Reset 4 Points</button>
             <button class="primary" style="flex:1;" onclick="saveCameraHomography()">Save Floor Calibration</button>
           </div>
-          <div style="display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
-      <input id="live-search" placeholder="Search camera name or ID..." style="max-width:260px;" oninput="renderCameraTable()" />
-      <select id="live-floor-filter" style="max-width:160px;" onchange="renderCameraTable()">
-        <option value="">All Floors</option>
-      </select>
-    </div>
-
-    <table>
+          <table>
             <thead><tr><th>Camera</th><th>Zone Group</th><th>Action</th></tr></thead>
             <tbody id="homo-tbody"></tbody>
           </table>
@@ -283,6 +277,8 @@
           <div id="test-status" class="status-msg"></div>
           <img id="test-preview" style="display:none; max-width:100%; max-height:180px; margin-top:8px; border-radius:6px;" />
         </div>
+        <div><label>RTSP Username (optional)</label><input id="f-user" placeholder="admin" /></div>
+        <div><label>RTSP Password (optional, auto-encoded)</label><input id="f-pass" type="password" placeholder="••••••" /></div>
         <div><label>Inference FPS</label><input id="f-fps" type="number" value="10" step="1" min="1" max="30" /></div>
         <div>
           <label>Detection Model</label>
@@ -312,6 +308,54 @@
       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
         <button onclick="closeModal('cam-modal')">Cancel</button>
         <button class="primary" onclick="saveCamera()">Save &amp; Start Stream</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bulk NVR & CSV Modal -->
+  <div id="bulk-modal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 style="margin:0">Bulk Add Mall Cameras (NVR / CSV)</h3>
+        <button onclick="closeModal('bulk-modal')">Close</button>
+      </div>
+      <div class="card" style="margin-bottom:14px;">
+        <h4 style="margin:0 0 10px;">1. NVR Channel Generator (1 Click = 16–64 Cams)</h4>
+        <div class="grid-2">
+          <div>
+            <label>NVR Brand</label>
+            <select id="nvr-brand">
+              <option value="hikvision">Hikvision (/Streaming/Channels/X02)</option>
+              <option value="dahua">Dahua (/cam/realmonitor?channel=X&amp;subtype=1)</option>
+              <option value="cpplus">CP Plus (Dahua-compatible)</option>
+              <option value="uniview">Uniview (/unicast/cX/s1/live)</option>
+            </select>
+          </div>
+          <div><label>NVR IP Address</label><input id="nvr-ip" placeholder="192.168.1.100" /></div>
+          <div><label>RTSP Port</label><input id="nvr-port" type="number" value="554" /></div>
+          <div><label>Floor ID</label><input id="nvr-floor" type="number" value="1" min="1" /></div>
+          <div><label>Username</label><input id="nvr-user" value="admin" /></div>
+          <div><label>Password</label><input id="nvr-pass" type="password" placeholder="••••••" /></div>
+          <div><label>Start Channel</label><input id="nvr-start" type="number" value="1" min="1" /></div>
+          <div><label>End Channel</label><input id="nvr-end" type="number" value="16" min="1" /></div>
+          <div><label>Name Prefix</label><input id="nvr-prefix" value="NVR Cam" /></div>
+          <div><label>Inference FPS</label><input id="nvr-fps" type="number" value="5" min="1" max="30" /></div>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px;">
+          <span id="nvr-status" class="status-msg" style="margin:0;"></span>
+          <button class="primary" onclick="submitBulkNvr()">Generate &amp; Add Channels</button>
+        </div>
+      </div>
+      <div class="card">
+        <h4 style="margin:0 0 8px;">2. Import from CSV</h4>
+        <div class="status-msg" style="margin-top:0; margin-bottom:10px;">
+          Columns: <code>camera_name, floor_id, rtsp_url</code> (or <code>ip, brand, channel, username, password</code>).
+        </div>
+        <div style="display:flex; gap:10px; align-items:center;">
+          <input id="csv-file" type="file" accept=".csv,text/csv" />
+          <button class="primary" onclick="uploadBulkCsv()">Import CSV</button>
+        </div>
+        <div id="csv-status" class="status-msg"></div>
       </div>
     </div>
   </div>
