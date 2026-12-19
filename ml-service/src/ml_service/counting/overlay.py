@@ -24,6 +24,7 @@ def draw_camera_pane(
     selected_zone_id: int | None = None,
     paused: bool = False,
     track_statuses: dict[int, str] | None = None,
+    floor_mapper: Any | None = None,
 ) -> np.ndarray:
     """Return an annotated camera frame with multi-gate lines, IN/OUT arrows, and tracks."""
     canvas = frame.copy()
@@ -69,12 +70,33 @@ def draw_camera_pane(
             neg_col = red_col if in_is_pos else green_col
 
             if zone.gate_half_depth > 0.0:
-                dnx = -(zp2[1] - zp1[1]) / max(1e-6, math.hypot(zp2[0] - zp1[0], zp2[1] - zp1[1]))
-                dny = (zp2[0] - zp1[0]) / max(1e-6, math.hypot(zp2[0] - zp1[0], zp2[1] - zp1[1]))
-                off_x = int(dnx * zone.gate_half_depth * w)
-                off_y = int(dny * zone.gate_half_depth * h)
-                cv2.line(canvas, (p1[0] + off_x, p1[1] + off_y), (p2[0] + off_x, p2[1] + off_y), pos_col, 2, cv2.LINE_AA)
-                cv2.line(canvas, (p1[0] - off_x, p1[1] - off_y), (p2[0] - off_x, p2[1] - off_y), neg_col, 2, cv2.LINE_AA)
+                if (
+                    zone.use_floor_plane
+                    and floor_mapper is not None
+                    and floor_mapper.has_camera(config.camera_id)
+                ):
+                    r1 = floor_mapper.project(config.camera_id, zp1)
+                    r2 = floor_mapper.project(config.camera_id, zp2)
+                    if r1 is not None and r2 is not None:
+                        fp1, fp2 = r1[1], r2[1]
+                        flen = max(1e-6, math.hypot(fp2[0] - fp1[0], fp2[1] - fp1[1]))
+                        fnx = -(fp2[1] - fp1[1]) / flen
+                        fny = (fp2[0] - fp1[0]) / flen
+                        f_half = zone.gate_half_depth * floor_mapper.floor_span(config.camera_id)
+                        pos1 = floor_mapper.project_to_image(config.camera_id, (fp1[0] + fnx * f_half, fp1[1] + fny * f_half))
+                        pos2 = floor_mapper.project_to_image(config.camera_id, (fp2[0] + fnx * f_half, fp2[1] + fny * f_half))
+                        neg1 = floor_mapper.project_to_image(config.camera_id, (fp1[0] - fnx * f_half, fp1[1] - fny * f_half))
+                        neg2 = floor_mapper.project_to_image(config.camera_id, (fp2[0] - fnx * f_half, fp2[1] - fny * f_half))
+                        if pos1 and pos2 and neg1 and neg2:
+                            cv2.line(canvas, (int(pos1[0] * w), int(pos1[1] * h)), (int(pos2[0] * w), int(pos2[1] * h)), pos_col, 2, cv2.LINE_AA)
+                            cv2.line(canvas, (int(neg1[0] * w), int(neg1[1] * h)), (int(neg2[0] * w), int(neg2[1] * h)), neg_col, 2, cv2.LINE_AA)
+                else:
+                    dnx = -(zp2[1] - zp1[1]) / max(1e-6, math.hypot(zp2[0] - zp1[0], zp2[1] - zp1[1]))
+                    dny = (zp2[0] - zp1[0]) / max(1e-6, math.hypot(zp2[0] - zp1[0], zp2[1] - zp1[1]))
+                    off_x = int(dnx * zone.gate_half_depth * w)
+                    off_y = int(dny * zone.gate_half_depth * h)
+                    cv2.line(canvas, (p1[0] + off_x, p1[1] + off_y), (p2[0] + off_x, p2[1] + off_y), pos_col, 2, cv2.LINE_AA)
+                    cv2.line(canvas, (p1[0] - off_x, p1[1] - off_y), (p2[0] - off_x, p2[1] - off_y), neg_col, 2, cv2.LINE_AA)
 
             # Arrow toward positive side
             in_end = (int(mid_x + nx * 26), int(mid_y + ny * 26))

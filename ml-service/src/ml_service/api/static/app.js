@@ -412,6 +412,7 @@ document.getElementById("gate-canvas").addEventListener("click", (e) => {
       p1: pendingPt,
       p2: [nx, ny],
       gate_half_depth: 0.02,
+      use_floor_plane: false,
       positive_cross_event: "ENTRY",
       negative_cross_event: "EXIT",
       cooldown_sec: 0.3,
@@ -438,6 +439,11 @@ function renderGateList() {
       <label>Gate Depth: ${z.gate_half_depth.toFixed(3)}</label>
       <input type="range" min="0.005" max="0.08" step="0.005" value="${z.gate_half_depth}"
         oninput="gateZones[${idx}].gate_half_depth=Number(this.value); renderGateList(); drawGateCanvas();" />
+      <label style="display:flex; align-items:center; gap:6px; margin-top:6px;">
+        <input type="checkbox" style="width:auto;" ${z.use_floor_plane ? "checked" : ""}
+          onchange="gateZones[${idx}].use_floor_plane=this.checked;" />
+        3D Floor-Plane Perspective (4-pt Homography)
+      </label>
     </div>
   `).join("");
 }

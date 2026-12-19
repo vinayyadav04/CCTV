@@ -75,11 +75,31 @@ class DualLineGateCounter:
             if old_key in self._cooldowns:
                 self._cooldowns[new_key] = self._cooldowns.pop(old_key)
 
+    def _zone_geometry(
+        self,
+        zone: CountingZoneConfig,
+        pt: tuple[float, float],
+        floor_mapper: Any | None = None,
+    ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], float]:
+        half = max(0.004, zone.gate_half_depth)
+        if (
+            zone.use_floor_plane
+            and floor_mapper is not None
+            and floor_mapper.has_camera(self._config.camera_id)
+        ):
+            r1 = floor_mapper.project(self._config.camera_id, zone.p1)
+            r2 = floor_mapper.project(self._config.camera_id, zone.p2)
+            rp = floor_mapper.project(self._config.camera_id, pt)
+            if r1 is not None and r2 is not None and rp is not None:
+                return r1[1], r2[1], rp[1], half * floor_mapper.floor_span(self._config.camera_id)
+        return zone.p1, zone.p2, pt, half
+
     def recompute_side_counts(
         self,
         people: list[TrackedPerson],
         ref_points: dict[int, tuple[float, float]] | None = None,
         reset_baseline: bool = False,
+        floor_mapper: Any | None = None,
     ) -> None:
         """Recompute live IN SIDE / OUT SIDE counts from current zones and people."""
         if not self._config.zones:
@@ -98,7 +118,8 @@ class DualLineGateCounter:
                 if ref_points
                 else person.foot_point_norm
             )
-            dist0, _ = _signed_dist_and_proj(z0.p1, z0.p2, pt)
+            zp1, zp2, zpt, _ = self._zone_geometry(z0, pt, floor_mapper)
+            dist0, _ = _signed_dist_and_proj(zp1, zp2, zpt)
             if (dist0 >= 0 and in_is_pos) or (dist0 < 0 and not in_is_pos):
                 curr_in += 1
             else:
@@ -115,6 +136,7 @@ class DualLineGateCounter:
         now_mono: float | None = None,
         zone_active: bool = True,
         ref_points: dict[int, tuple[float, float]] | None = None,
+        floor_mapper: Any | None = None,
     ) -> list[CountingEvent]:
         ts = timestamp or datetime.now(timezone.utc)
         mono = now_mono if now_mono is not None else time.monotonic()
@@ -138,11 +160,11 @@ class DualLineGateCounter:
 
             for zone in self._config.zones:
                 self._ensure_zone_stat(zone)
-                ev = self._check_gate(zone, tid, pt, ts, mono)
+                ev = self._check_gate(zone, tid, pt, ts, mono, floor_mapper=floor_mapper)
                 if ev is not None:
                     events.append(ev)
 
-        self.recompute_side_counts(people, ref_points)
+        self.recompute_side_counts(people, ref_points, floor_mapper=floor_mapper)
 
         stale = [tid for tid, seen in self._last_seen_mono.items() if (mono - seen) > 30.0]
         for tid in stale:
@@ -160,12 +182,13 @@ class DualLineGateCounter:
         pt: tuple[float, float],
         ts: datetime,
         mono: float,
+        floor_mapper: Any | None = None,
     ) -> CountingEvent | None:
-        dist, proj = _signed_dist_and_proj(zone.p1, zone.p2, pt)
+        zp1, zp2, zpt, half = self._zone_geometry(zone, pt, floor_mapper)
+        dist, proj = _signed_dist_and_proj(zp1, zp2, zpt)
         if proj < -0.02 or proj > 1.02:
             return None
 
-        half = max(0.004, zone.gate_half_depth)
         curr_side = 1 if dist > half else (-1 if dist < -half else 0)
         if curr_side == 0:
             return None

@@ -30,6 +30,7 @@ class CountingZoneConfig(BaseModel):
     # Gate half-depth in normalized [0..1] coords for Dual-Line Gate (A <-> B).
     # Set to 0.0 to behave as a single line, or e.g. 0.03 for a 6% deep gate.
     gate_half_depth: float = Field(default=0.03, ge=0.0, le=0.25)
+    use_floor_plane: bool = False
     positive_cross_event: EventTypeLiteral = "ENTRY"
     negative_cross_event: EventTypeLiteral = "EXIT"
     cooldown_sec: float = Field(default=2.0, ge=0.0)

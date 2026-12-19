@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import time
 from typing import Any
 
@@ -9,6 +10,7 @@ from huggingface_hub import hf_hub_download
 from ultralytics import YOLO
 
 from ml_service.config.models import CameraConfig, TrackedPerson
+from ml_service.detection.onnx_tracker import OnnxYoloTracker
 
 
 def _resolve_model_path(model_name: str) -> tuple[str, bool]:
@@ -24,6 +26,11 @@ def _resolve_model_path(model_name: str) -> tuple[str, bool]:
             raise ValueError(f"Invalid Hugging Face model spec '{model_name}', expected 'hf:<owner>/<repo>/<file>'")
         repo_id, filename = parts
         return hf_hub_download(repo_id=repo_id, filename=filename), is_head
+    p = Path(model_name)
+    if not p.is_file() and model_name.lower().endswith(".onnx"):
+        candidate = Path(__file__).resolve().parents[3] / "models" / p.name
+        if candidate.is_file():
+            return str(candidate), is_head
     return model_name, is_head
 
 
@@ -33,13 +40,20 @@ class CameraYoloTracker:
     def __init__(self, config: CameraConfig) -> None:
         self._config = config
         weights_path, self._is_head_model = _resolve_model_path(config.model_name)
-        self._model = YOLO(weights_path)
+        self._onnx_impl: OnnxYoloTracker | None = None
+        if weights_path.lower().endswith(".onnx"):
+            self._onnx_impl = OnnxYoloTracker(config, weights_path, is_head_model=self._is_head_model)
+            self._model = None
+        else:
+            self._model = YOLO(weights_path)
 
     def process_frame(self, frame: Any) -> tuple[list[TrackedPerson], float]:
         """Run human/head detection + tracking on a BGR frame.
 
         Returns (tracked_people, inference_latency_ms).
         """
+        if self._onnx_impl is not None:
+            return self._onnx_impl.process_frame(frame)
         h, w = frame.shape[:2]
         t0 = time.perf_counter()
         track_kwargs: dict[str, Any] = {

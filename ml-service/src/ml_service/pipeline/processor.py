@@ -86,7 +86,10 @@ class FrameProcessor:
         """Re-render the last frame (e.g. while paused after editing gates)."""
         if self._last_frame is None:
             return None
-        self.counter.recompute_side_counts(self._last_people, self._last_ref_points, reset_baseline=True)
+        floor_mapper = self._global_registry._homography if self._global_registry is not None else None
+        self.counter.recompute_side_counts(
+            self._last_people, self._last_ref_points, reset_baseline=True, floor_mapper=floor_mapper
+        )
         if self.tracker is None:
             return self._last_frame
         return draw_camera_pane(
@@ -101,6 +104,7 @@ class FrameProcessor:
             selected_zone_id=selected_zone_id,
             paused=paused,
             track_statuses=self.counter.track_statuses,
+            floor_mapper=floor_mapper,
         )
 
     def process(
@@ -182,12 +186,14 @@ class FrameProcessor:
             buf = self.trails.setdefault(p.tracking_id, deque(maxlen=8))
             buf.append(p.foot_point_norm)
 
+        floor_mapper = self._global_registry._homography if self._global_registry is not None else None
         events = self.counter.update(
             people,
             timestamp=captured_at,
             now_mono=mono,
             zone_active=zone_active,
             ref_points=ref_points,
+            floor_mapper=floor_mapper,
         )
         if events:
             gid_by_local = {p.tracking_id: p.global_track_id for p in people if p.global_track_id is not None}
@@ -212,6 +218,7 @@ class FrameProcessor:
                 selected_zone_id=selected_zone_id,
                 paused=paused,
                 track_statuses=self.counter.track_statuses,
+                floor_mapper=floor_mapper,
             )
             if render
             else None
